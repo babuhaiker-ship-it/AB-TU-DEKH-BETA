@@ -11,7 +11,7 @@ from hydrogram.types import (
     InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, Message, InputMediaVideo, CallbackQuery, WebAppInfo, User as HyUser, Chat as HyChat
 )
 from hydrogram.handlers import MessageHandler, CallbackQueryHandler
-from hydrogram.errors import UserIsBlocked, ChatInvalid, MessageIdInvalid, FloodWait, PeerIdInvalid, RPCError, FileIdInvalid, FileReferenceExpired, ChatAdminRequired
+from hydrogram.errors import UserIsBlocked, ChatInvalid, MessageIdInvalid, MessageNotModified, FloodWait, PeerIdInvalid, RPCError, FileIdInvalid, FileReferenceExpired, ChatAdminRequired
 from hydrogram.enums import ChatMemberStatus, ChatType
 from pymongo import MongoClient, ASCENDING, DESCENDING, ReturnDocument, UpdateOne # Import UpdateOne for bulk operations
 import aiohttp
@@ -45,8 +45,9 @@ class BotConfig:
     MONGO_URI = os.environ.get('MONGO_URI')
     MONGO_DB_NAME = os.environ.get('MONGO_DB_NAME')
 
-    # Configuration Parameters (With Defaults)
-    BUY_BOT_URL = os.environ.get('BUY_BOT_URL', 'https://t.me/nyraapaybot?start')
+    # Configuration Parameters (With Defaults) - These become INITIAL DEFAULTS only
+    # Runtime values are now managed by config_manager (DB-backed, live editable)
+    BUY_BOT_URL = os.environ.get('BUY_BOT_URL', 'https://t.me/ShareSins_paybot?start')
     OWNER_ID = int(os.environ.get('OWNER_ID', 6612030110))
     TUTORIAL_LINK_2 = os.environ.get('TUTORIAL_LINK_2', 'https://t.me/urlshortenertutorial')
     TOKEN_EXPIRY = int(os.environ.get('TOKEN_EXPIRY', 21600))
@@ -86,12 +87,25 @@ try:
 except Exception as e:
     raise RuntimeError(f"Failed to load bot configuration: {e}")
 
+import copy
+from html.parser import HTMLParser
+
+# Dynamic Config Manager, Message & Gate Registry, and /setmsg & /setconfig Panels
+# are defined inline below MongoDB setup in this single-file architecture.
+
 # --- Batch Add Constants ---
 BATCH_UPLOAD_LIMIT = 20
 BATCH_COOLDOWN_SECONDS = 60
 
 # --- MongoDB Setup ---
-client = MongoClient(config.MONGO_URI, tz_aware=True)
+client = MongoClient(
+    config.MONGO_URI,
+    tz_aware=True,
+    maxPoolSize=100,
+    minPoolSize=10,
+    maxIdleTimeMS=45000,
+    serverSelectionTimeoutMS=5000
+)
 db = client[config.MONGO_DB_NAME]
 users_collection = db['users']
 tokens_collection = db['tokens']
@@ -230,10 +244,11 @@ async def lifespan(app: FastAPI):
         try:
             if bot.is_connected:
                 await bot.delete_messages(menu_info['chat_id'], menu_info['message_id'])
+                exp_text, exp_kb = await get_message("video_expired")
                 await bot.send_message(
                     menu_info['chat_id'],
-                    "⏳ Video Expired!\nTap below to get a new video.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Get Video", callback_data="get_default_video")]])
+                    exp_text,
+                    reply_markup=exp_kb
                 )
         except Exception as e:
             logger.error(f"Failed to delete active menu for user {user_id} on shutdown: {e}")
@@ -261,31 +276,71 @@ batch_add_state = {} # State for /batchadd
 # NEW: Admin states for channel management
 admin_fsub_state = defaultdict(dict)
 admin_data_channel_state = defaultdict(dict)
+admin_setmsg_state = defaultdict(dict)
+admin_setconfig_state = defaultdict(dict)
+
+
+def clear_admin_input_states(user_id: int, preserve: str = None) -> list[str]:
+    """Clears active multi-step admin text input states, optionally preserving one state name."""
+    state_map = [
+        ("owner_add_admin", owner_add_admin_state),
+        ("delete_user", admin_delete_user_state),
+        ("shortener_setup", admin_shortener_setup_state),
+        ("rename_category", admin_rename_category_state),
+        ("fsub", admin_fsub_state),
+        ("data_channel", admin_data_channel_state),
+        ("setmsg", admin_setmsg_state),
+        ("setconfig", admin_setconfig_state),
+    ]
+    cleared = []
+    for name, state_dict in state_map:
+        if name != preserve and user_id in state_dict:
+            del state_dict[user_id]
+            cleared.append(name)
+    return cleared
+
+
+async def safe_edit_or_send(
+    client: Client,
+    chat_id: int,
+    text: str,
+    reply_markup: InlineKeyboardMarkup = None,
+    edit_message: Message = None,
+):
+    """Edits an admin panel message in place (ignoring MessageNotModified) or sends a new one."""
+    if edit_message:
+        try:
+            await edit_message.edit_text(text, reply_markup=reply_markup)
+        except MessageNotModified:
+            pass
+    else:
+        await client.send_message(chat_id, text, reply_markup=reply_markup)
 
 
 # --- Message Tracking and Immediate Deletion ---
 active_video_message = {}
+_user_unlock_message = {}       # user_id -> last unlock/ad prompt message_id
+_user_autodelete_notice = {}    # chat_id -> {'message_id': int, 'count': int}
+
+
+async def _send_tracked_unlock_message(client: Client, chat_id: int, user_id: int, text: str, reply_markup=None):
+    """Deletes any previous unlock/ad message for this user before sending the new one."""
+    prev_id = _user_unlock_message.pop(user_id, None)
+    if prev_id:
+        try:
+            await client.delete_messages(chat_id, prev_id)
+        except Exception:
+            pass
+    sent = await client.send_message(chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
+    if sent:
+        _user_unlock_message[user_id] = sent.id
+    return sent
 
 # --- User Upload State ---
 user_upload_state = defaultdict(dict) # user_id -> {'in_upload_mode': bool, 'session_uploads': int, 'status_message_id': int}
 upload_inactivity_timers = {} # user_id -> asyncio.Task
 REVIEW_CHAT_ID = None
-UPLOAD_CONFIG = {
-    'daily_max': config.UPLOAD_DAILY_MAX,
-    'auto_give_scrolls': True,
-    'temp_scrolls_amount': config.UPLOAD_TEMP_SCROLLS,
-    'temp_scrolls_expiry_hours': config.UPLOAD_TEMP_SCROLLS_EXPIRY_HOURS,
-    'min_upload_count': config.UPLOAD_MIN_COUNT,
-    'max_pending': config.UPLOAD_MAX_PENDING,
-    'milestones_enabled': False,
-    'milestones': {
-        "5": 2.0,
-        "10": 4.0
-    },
-    'reward_tokens_hours': 2.0,
-    'session_limit_count': 10,
-    'session_limit_minutes': 10
-}
+UPLOAD_CONFIG = {}
 
 # --- Navigation Spam Control ---
 processing_navigation_lock = set()
@@ -332,6 +387,7 @@ async def load_force_sub_channels():
     """Loads force subscribe channels from the database."""
     global FORCE_SUB_CHANNELS
     FORCE_SUB_CHANNELS = list(force_sub_channels_collection.find({}))
+    _membership_cache.clear()
     logger.info(f"Loaded {len(FORCE_SUB_CHANNELS)} force subscribe channels.")
 
 async def load_shortener_setting():
@@ -351,6 +407,20 @@ async def load_token_button_setting():
 async def load_upload_config():
     """Loads upload configuration and review chat ID from database."""
     global REVIEW_CHAT_ID, UPLOAD_CONFIG
+    defaults = {
+        'daily_max': config.UPLOAD_DAILY_MAX,
+        'temp_scrolls_amount': config.UPLOAD_TEMP_SCROLLS,
+        'temp_scrolls_expiry_hours': config.UPLOAD_TEMP_SCROLLS_EXPIRY_HOURS,
+        'min_upload_count': config.UPLOAD_MIN_COUNT,
+        'max_pending': config.UPLOAD_MAX_PENDING,
+        'auto_give_scrolls': True,
+        'reward_tokens_hours': 2.0,
+        'session_limit_count': 10,
+        'session_limit_minutes': 10,
+        'milestones_enabled': False,
+        'milestones': {}
+    }
+    UPLOAD_CONFIG.update(defaults)
     config_doc = settings_collection.find_one({'_id': 'upload_config'})
     if config_doc:
         UPLOAD_CONFIG.update(config_doc.get('settings', {}))
@@ -358,6 +428,1509 @@ async def load_upload_config():
         logger.info(f"Loaded upload config: {UPLOAD_CONFIG}, Review Chat ID: {REVIEW_CHAT_ID}")
     else:
         logger.info("No upload config found in DB, using defaults.")
+
+# ==============================================================================
+# --- PHASE 1: DYNAMIC LIVE CONFIG MANAGER (_id: "dynamic_bot_config") ---
+# ==============================================================================
+
+DEFAULT_REFERRAL_MILESTONES = {
+    "5": {"days": 1, "label": "5 Referrals", "enabled": True},
+    "10": {"days": 3, "label": "10 Referrals", "enabled": True},
+    "20": {"days": 7, "label": "20 Referrals", "enabled": True},
+    "50": {"days": 30, "label": "50 Referrals", "enabled": True},
+}
+
+CONFIG_GROUPS = [
+    ("tokens", "⏱️ Tokens & Access Timing"),
+    ("limits", "📜 Free Limits & Scrolls"),
+    ("links", "🔗 Links, Pricing & Bots"),
+    ("milestones", "🏆 Referral Milestones"),
+    ("protection", "🛡️ Protection & Display"),
+    ("uploads", "📤 Upload System"),
+]
+
+UNLOCK_BUTTON_CHOICES = [
+    ("bank", "🔋 Bank Token"),
+    ("ad", "🔗 Watch Ad (Shortener)"),
+    ("ssrb", "🔐 Human Verify"),
+    ("upload", "📤 Upload & Earn"),
+    ("vip", "🔴 Red Token (VIP)"),
+    ("refer", "🔗 Refer & Earn"),
+    ("refresh", "🔄 Refresh Status"),
+]
+UNLOCK_BUTTON_PRESETS = {
+    "all": ("♻️ All Buttons", ["bank", "ad", "ssrb", "upload", "vip", "refer", "refresh"]),
+    "shortener_only": ("🔗 Shortener Only", ["ad", "refresh"]),
+    "ssrb_only": ("🔐 Human Verify Only", ["ssrb", "refresh"]),
+    "vip_only": ("🔴 Red Token Only", ["vip"]),
+    "upload_only": ("📤 Upload Only", ["upload", "refresh"]),
+}
+UNLOCK_SCREEN_KEYS = {
+    "access_limit_reached",
+    "token_earning_shortener_off",
+    "token_earning_pending",
+    "token_earning_info",
+    "vip_upsell_message",
+    "category_locked_vip",
+}
+_UNLOCK_BTN_ID_ALIAS = {"buy_vip": "vip", "upgrade": "vip"}
+
+# Each entry: key -> metadata + initial default
+CONFIG_SCHEMA = {
+    # Group 1: Tokens & Access Timing
+    "TOKEN_EXPIRY": {"group": "tokens", "type": "int", "min": 60, "default": config.TOKEN_EXPIRY, "label": "Token Expiry (sec)", "desc": "Duration of one standard token in seconds."},
+    "TOKEN_ACCESS_HOURS": {"group": "tokens", "type": "float", "min": 0.1, "default": config.TOKEN_ACCESS_HOURS, "label": "Ad Unlock Hours", "desc": "Display hours shown on the ad-unlock button & text."},
+    "VERIFICATION_TOKEN_DURATION_HOURS": {"group": "tokens", "type": "float", "min": 0.1, "default": config.VERIFICATION_TOKEN_DURATION_HOURS, "label": "SSRB Verify Hours", "desc": "Hours granted when human verification completes."},
+    "NEW_USER_TOKEN_DAYS": {"group": "tokens", "type": "int", "min": 0, "default": 2, "label": "New User Token (days)", "desc": "Free active token days granted on first /start (0 = none)."},
+    "REFERRAL_BONUS": {"group": "tokens", "type": "int", "min": 0, "default": config.REFERRAL_BONUS, "label": "Referral Bonus Tokens", "desc": "Number of tokens granted per referral."},
+    "REFRESH_BONUS": {"group": "tokens", "type": "int", "min": 1, "default": config.REFRESH_BONUS, "label": "Shortener Bonus Tokens", "desc": "Number of tokens granted on URL shortener completion."},
+    "REFRESH_TOKEN_LINK_EXPIRY_SECONDS": {"group": "tokens", "type": "int", "min": 60, "default": config.REFRESH_TOKEN_LINK_EXPIRY_SECONDS, "label": "Refresh Link Expiry (sec)", "desc": "TTL for generated token refresh links."},
+    "MENU_EXPIRY_MINUTES": {"group": "tokens", "type": "int", "min": 1, "default": config.MENU_EXPIRY_MINUTES, "label": "Menu Expiry (min)", "desc": "Minutes before an idle video menu auto-expires."},
+    "DOWNLOAD_AUTO_DELETE_SECONDS": {"group": "tokens", "type": "int", "min": 10, "default": 600, "label": "Download Delete (sec)", "desc": "Seconds before a temporary downloaded video is deleted."},
+
+    # Group 2: Free Limits & Scrolls
+    "DAILY_FREE_VIDEOS": {"group": "limits", "type": "int", "min": 0, "default": config.DAILY_FREE_VIDEOS, "label": "Daily Free Videos", "desc": "Free videos allowed per reset window."},
+    "FREE_VIDEO_RESET_HOURS": {"group": "limits", "type": "int", "min": 1, "default": config.FREE_VIDEO_RESET_HOURS, "label": "Free Video Reset (hrs)", "desc": "Hours until daily free video quota resets."},
+    "NEW_USER_SCROLLS": {"group": "limits", "type": "int", "min": 0, "default": config.NEW_USER_SCROLLS, "label": "New User Scrolls", "desc": "Initial free scrolls counter for new users."},
+    "DAILY_FREE_SCROLLS": {"group": "limits", "type": "int", "min": 0, "default": config.DAILY_FREE_SCROLLS, "label": "Daily Free Scrolls", "desc": "Daily free scroll allowance."},
+    "FREE_SCROLL_RESET_HOURS": {"group": "limits", "type": "int", "min": 1, "default": config.FREE_SCROLL_RESET_HOURS, "label": "Free Scroll Reset (hrs)", "desc": "Hours until free scroll usage resets."},
+    "FREE_BATCH_LIMIT": {"group": "limits", "type": "int", "min": 0, "default": config.FREE_BATCH_LIMIT, "label": "Free Batch Limit", "desc": "Max batch claims per free reset window."},
+    "FREE_LIMIT_RESET_HOURS": {"group": "limits", "type": "int", "min": 1, "default": config.FREE_LIMIT_RESET_HOURS, "label": "Batch Limit Reset (hrs)", "desc": "Hours until batch free limit resets."},
+    "FREE_USER_SAVE_LIMIT": {"group": "limits", "type": "int", "min": 0, "default": config.FREE_USER_SAVE_LIMIT, "label": "Free Save Limit", "desc": "Max bookmarks for free users before unlock is required."},
+    "FREE_DOWNLOADS_PER_WEEK": {"group": "limits", "type": "int", "min": 0, "default": 0, "label": "Free Downloads / Week", "desc": "Weekly free downloads for free users (0 = unlock required)."},
+    "FREE_CAT_CHANGES_PER_WEEK": {"group": "limits", "type": "int", "min": 0, "default": 0, "label": "Free Category Changes / Week", "desc": "Weekly free category switches for free users (0 = unlock required)."},
+    "GETVIDEO_MIN_ACCESS_LIMIT": {"group": "limits", "type": "int", "min": 0, "default": 2, "label": "GetVideo Min Limit", "desc": "Minimum free access limit passed on Get Video / Watch More."},
+    "CATEGORY_MIN_ACCESS_LIMIT": {"group": "limits", "type": "int", "min": 0, "default": 1, "label": "Category Min Limit", "desc": "Minimum free access limit passed on category browsing."},
+
+    # Group 3: Links, Pricing & External Bots
+    "BUY_BOT_URL": {"group": "links", "type": "url", "default": config.BUY_BOT_URL, "label": "VIP / Buy Bot URL", "desc": "URL opened by Red Token / Support / VIP buttons."},
+    "PAYBOT_USERNAME_LABEL": {"group": "links", "type": "str", "default": "@ShareSins_paybot", "label": "Paybot Display Label", "desc": "Display username shown inside VIP prompts/buttons."},
+    "TUTORIAL_LINK_2": {"group": "links", "type": "url", "default": config.TUTORIAL_LINK_2, "label": "Shortener Tutorial URL", "desc": "Tutorial link for URL shortener help."},
+    "PRIVACY_POLICY_URL": {"group": "links", "type": "url", "default": "https://t.me/privacy_policy7/6", "label": "Privacy Policy URL", "desc": "URL used on the age-verification screen."},
+    "VERIFICATION_BOT_USERNAME": {"group": "links", "type": "str", "default": "savefilesharebot", "label": "SSRB Verify Bot", "desc": "Bot username (without @) for human verification deep links."},
+    "PREMIUM_TRIAL_PRICE_INR": {"group": "links", "type": "int", "min": 1, "default": config.PREMIUM_TRIAL_PRICE_INR, "label": "Trial Price (INR)", "desc": "VIP trial price used in {trial_price} placeholders."},
+    "PREMIUM_MONTH_PRICE_INR": {"group": "links", "type": "int", "min": 1, "default": config.PREMIUM_MONTH_PRICE_INR, "label": "Monthly Price (INR)", "desc": "VIP monthly price used in {month_price} placeholders."},
+
+    # Group 5: Protection, Rate Limits & Display
+    "PROTECT_CONTENT": {"group": "protection", "type": "bool", "default": True, "label": "Protect Content", "desc": "Prevent forwarding/saving from the video player."},
+    "AUTO_DELETE": {"group": "protection", "type": "bool", "default": True, "label": "Auto-Delete Flag", "desc": "Auto-delete flag stored in bot settings."},
+    "SHORTENER_DISABLED": {"group": "protection", "type": "bool", "default": False, "label": "Shortener Disabled", "desc": "Hide/disable URL shortener ad unlock links."},
+    "TOKEN_BUTTON_DISABLED": {"group": "protection", "type": "bool", "default": False, "label": "Hide VIP Button", "desc": "Hide 'Get Red Token' purchase button from free screens."},
+    "AGE_VERIFICATION_ENABLED": {"group": "protection", "type": "bool", "default": True, "label": "Age Gate Enabled", "desc": "Require 18+ confirmation on /start."},
+    "STRIP_HASHTAGS": {"group": "protection", "type": "bool", "default": True, "label": "Strip Hashtags", "desc": "Remove '#' symbols from video custom captions."},
+    "FAKE_LIKE_MIN": {"group": "protection", "type": "int", "min": 0, "max": 99, "default": 45, "label": "Fake Like Min %", "desc": "Lower bound for generated video like ratio."},
+    "FAKE_LIKE_MAX": {"group": "protection", "type": "int", "min": 1, "max": 100, "default": 95, "label": "Fake Like Max %", "desc": "Upper bound for generated video like ratio."},
+    "RATE_LIMIT_MAX": {"group": "protection", "type": "int", "min": 1, "default": 60, "label": "Rate Limit Max Req", "desc": "Max requests allowed per rate-limit window."},
+    "RATE_LIMIT_WINDOW": {"group": "protection", "type": "int", "min": 5, "default": 120, "label": "Rate Limit Window (sec)", "desc": "Sliding window length in seconds."},
+    "BYPASS_LIMIT_SECONDS": {"group": "protection", "type": "int", "min": 0, "default": 0, "label": "Bypass Anti-Cheat (sec)", "desc": "Minimum shortener completion seconds (0 = off)."},
+    "BATCH_PROCESSING_DELAY_SECONDS": {"group": "protection", "type": "int", "min": 1, "default": 5, "label": "Batch Add Delay (sec)", "desc": "Silence wait before processing /batchadd queue."},
+}
+CONFIG_KEYS_LIST = list(CONFIG_SCHEMA.keys())
+
+_DYNAMIC_CONFIG = {k: v["default"] for k, v in CONFIG_SCHEMA.items()}
+_DYNAMIC_CONFIG["REFERRAL_MILESTONES"] = copy.deepcopy(DEFAULT_REFERRAL_MILESTONES)
+_DYNAMIC_CONFIG["REFERRAL_MILESTONES_ENABLED"] = True
+_DYNAMIC_CONFIG["UNLOCK_BUTTONS"] = list(UNLOCK_BUTTON_PRESETS["all"][1])
+
+
+def get_enabled_unlock_buttons() -> list[str]:
+    raw = _DYNAMIC_CONFIG.get("UNLOCK_BUTTONS")
+    if isinstance(raw, list):
+        return raw
+    return list(UNLOCK_BUTTON_PRESETS["all"][1])
+
+
+def set_enabled_unlock_buttons(btn_ids: list[str]):
+    valid_order = [bid for bid, _ in UNLOCK_BUTTON_CHOICES]
+    cleaned = [bid for bid in valid_order if bid in btn_ids]
+    set_cfg("UNLOCK_BUTTONS", cleaned)
+
+
+def get_unlock_buttons_summary() -> str:
+    cur = get_enabled_unlock_buttons()
+    cur_set = set(cur)
+    for _, (label, preset_ids) in UNLOCK_BUTTON_PRESETS.items():
+        if cur_set == set(preset_ids):
+            return label
+    if not cur_set:
+        return "🚫 None"
+    short_names = {
+        "bank": "🔋 Bank",
+        "ad": "🔗 Ad",
+        "ssrb": "🔐 Verify",
+        "upload": "📤 Upload",
+        "vip": "🔴 VIP",
+        "refer": "🔗 Refer",
+        "refresh": "🔄 Refresh",
+    }
+    return " + ".join(short_names.get(b, b) for b in cur)
+
+
+def get_cfg(key: str, default=None):
+    if key in _DYNAMIC_CONFIG:
+        return _DYNAMIC_CONFIG[key]
+    if key in CONFIG_SCHEMA:
+        return CONFIG_SCHEMA[key]["default"]
+    return getattr(config, key, default)
+
+
+def get_cfg_int(key: str, default: int = 0) -> int:
+    try:
+        return int(get_cfg(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_cfg_float(key: str, default: float = 0.0) -> float:
+    try:
+        return float(get_cfg(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_cfg_bool(key: str, default: bool = False) -> bool:
+    val = get_cfg(key, default)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on", "enabled")
+    return bool(val)
+
+
+def get_cfg_str(key: str, default: str = "") -> str:
+    val = get_cfg(key, default)
+    return default if val is None else str(val)
+
+
+def get_bot_username_clean() -> str:
+    uname = get_cfg_str("BOT_USERNAME", config.BOT_USERNAME or "")
+    return uname[1:] if uname.startswith("@") else uname
+
+
+def get_referral_milestones() -> dict:
+    if not get_cfg_bool("REFERRAL_MILESTONES_ENABLED", True):
+        return {}
+    raw = _DYNAMIC_CONFIG.get("REFERRAL_MILESTONES")
+    if isinstance(raw, dict):
+        return raw
+    return DEFAULT_REFERRAL_MILESTONES
+
+
+def get_all_referral_milestones_raw() -> dict:
+    raw = _DYNAMIC_CONFIG.get("REFERRAL_MILESTONES")
+    if isinstance(raw, dict):
+        return raw
+    return copy.deepcopy(DEFAULT_REFERRAL_MILESTONES)
+
+
+def set_referral_milestones(milestones_dict: dict):
+    _DYNAMIC_CONFIG["REFERRAL_MILESTONES"] = milestones_dict
+    settings_collection.update_one(
+        {'_id': 'dynamic_bot_config'},
+        {'$set': {'values.REFERRAL_MILESTONES': milestones_dict, 'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+
+
+def sync_globals():
+    """Keeps legacy module-level globals & legacy DB docs aligned with dynamic config."""
+    global SHORTENER_DISABLED, TOKEN_BUTTON_DISABLED, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW
+    SHORTENER_DISABLED = get_cfg_bool("SHORTENER_DISABLED", False)
+    TOKEN_BUTTON_DISABLED = get_cfg_bool("TOKEN_BUTTON_DISABLED", False)
+    RATE_LIMIT_MAX = get_cfg_int("RATE_LIMIT_MAX", 60)
+    RATE_LIMIT_WINDOW = get_cfg_int("RATE_LIMIT_WINDOW", 120)
+
+
+def set_cfg(key: str, value):
+    """Updates a config key in memory and persists it to MongoDB + legacy mirrors."""
+    _DYNAMIC_CONFIG[key] = value
+    settings_collection.update_one(
+        {'_id': 'dynamic_bot_config'},
+        {'$set': {f'values.{key}': value, 'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+    # Mirror legacy DB settings so older helpers and /setconfig never drift
+    if key == "SHORTENER_DISABLED":
+        settings_collection.update_one({'_id': 'bot_settings'}, {'$set': {'shortener_disabled': bool(value)}}, upsert=True)
+    elif key == "TOKEN_BUTTON_DISABLED":
+        settings_collection.update_one({'_id': 'bot_settings'}, {'$set': {'token_button_disabled': bool(value)}}, upsert=True)
+    elif key == "BYPASS_LIMIT_SECONDS":
+        settings_collection.update_one({'_id': 'bot_settings'}, {'$set': {'bypass_limit_seconds': int(value)}}, upsert=True)
+    elif key == "PROTECT_CONTENT":
+        settings_collection.update_one({'_id': 'settings'}, {'$set': {'protect_content': bool(value)}}, upsert=True)
+    elif key == "AUTO_DELETE":
+        settings_collection.update_one({'_id': 'settings'}, {'$set': {'auto_delete': bool(value)}}, upsert=True)
+    sync_globals()
+
+
+def reset_cfg(key: str):
+    if key == "REFERRAL_MILESTONES":
+        set_referral_milestones(copy.deepcopy(DEFAULT_REFERRAL_MILESTONES))
+        return
+    if key == "REFERRAL_MILESTONES_ENABLED":
+        set_cfg(key, True)
+        return
+    if key in CONFIG_SCHEMA:
+        set_cfg(key, CONFIG_SCHEMA[key]["default"])
+
+
+async def initialize_config(client=None):
+    """Seeds missing keys into dynamic_bot_config and initializes message/gate registries."""
+    doc = settings_collection.find_one({'_id': 'dynamic_bot_config'}) or {}
+    stored = doc.get('values', {}) if isinstance(doc.get('values'), dict) else {}
+
+    # Seed from legacy DB docs on very first migration so existing toggles aren't lost
+    bot_settings_doc = settings_collection.find_one({'_id': 'bot_settings'}) or {}
+    legacy_settings_doc = settings_collection.find_one({'_id': 'settings'}) or {}
+
+    to_seed = {}
+    for key, meta in CONFIG_SCHEMA.items():
+        if key not in stored:
+            val = meta["default"]
+            if key == "SHORTENER_DISABLED" and "shortener_disabled" in bot_settings_doc:
+                val = bool(bot_settings_doc["shortener_disabled"])
+            elif key == "TOKEN_BUTTON_DISABLED" and "token_button_disabled" in bot_settings_doc:
+                val = bool(bot_settings_doc["token_button_disabled"])
+            elif key == "BYPASS_LIMIT_SECONDS" and "bypass_limit_seconds" in bot_settings_doc:
+                val = int(bot_settings_doc["bypass_limit_seconds"] or 0)
+            elif key == "PROTECT_CONTENT" and "protect_content" in legacy_settings_doc:
+                val = bool(legacy_settings_doc["protect_content"])
+            elif key == "AUTO_DELETE" and "auto_delete" in legacy_settings_doc:
+                val = bool(legacy_settings_doc["auto_delete"])
+            stored[key] = val
+            to_seed[f'values.{key}'] = val
+
+    if "REFERRAL_MILESTONES" not in stored:
+        stored["REFERRAL_MILESTONES"] = copy.deepcopy(DEFAULT_REFERRAL_MILESTONES)
+        to_seed["values.REFERRAL_MILESTONES"] = stored["REFERRAL_MILESTONES"]
+    if "REFERRAL_MILESTONES_ENABLED" not in stored:
+        stored["REFERRAL_MILESTONES_ENABLED"] = True
+        to_seed["values.REFERRAL_MILESTONES_ENABLED"] = True
+    if "UNLOCK_BUTTONS" not in stored:
+        stored["UNLOCK_BUTTONS"] = list(UNLOCK_BUTTON_PRESETS["all"][1])
+        to_seed["values.UNLOCK_BUTTONS"] = stored["UNLOCK_BUTTONS"]
+
+    if to_seed:
+        to_seed['updated_at'] = datetime.now(timezone.utc)
+        settings_collection.update_one({'_id': 'dynamic_bot_config'}, {'$set': to_seed}, upsert=True)
+
+    _DYNAMIC_CONFIG.update(stored)
+    sync_globals()
+    initialize_messages_and_gates()
+    logger.info(f"Dynamic config initialized ({len(CONFIG_SCHEMA)} keys) and message/gate registries loaded.")
+
+
+# ==============================================================================
+# --- PHASE 2: DYNAMIC MESSAGE & GATE REGISTRY ---
+# ==============================================================================
+
+class SafeDict(dict):
+    """Prevents KeyError if a customized message references an unknown placeholder."""
+    def __missing__(self, key):
+        return "{" + str(key) + "}"
+
+
+def safe_format(template: str, **kwargs) -> str:
+    if not template:
+        return ""
+    try:
+        return str(template).format_map(SafeDict(**kwargs))
+    except Exception as e:
+        logger.warning(f"safe_format fallback due to error: {e}")
+        return str(template)
+
+
+class _TelegramHTMLValidator(HTMLParser):
+    """Strict validator for Telegram's supported HTML subset."""
+    ALLOWED_TAGS = {
+        "b", "strong", "i", "em", "u", "ins", "s", "strike", "del",
+        "code", "pre", "a", "tg-spoiler", "blockquote", "tg-emoji"
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.stack = []
+        self.errors = []
+
+    def handle_starttag(self, tag, attrs):
+        tag_l = tag.lower()
+        if tag_l not in self.ALLOWED_TAGS:
+            self.errors.append(f"Unsupported tag <{tag}>")
+            return
+        if tag_l == "a":
+            attr_dict = dict(attrs)
+            if not attr_dict.get("href"):
+                self.errors.append("<a> tag must include an href=\"...\" attribute")
+        self.stack.append(tag_l)
+
+    def handle_startendtag(self, tag, attrs):
+        self.errors.append(f"Self-closing tag <{tag}/> is not supported by Telegram HTML")
+
+    def handle_endtag(self, tag):
+        tag_l = tag.lower()
+        if tag_l not in self.ALLOWED_TAGS:
+            self.errors.append(f"Unsupported closing tag </{tag}>")
+            return
+        if not self.stack:
+            self.errors.append(f"Unexpected closing tag </{tag}> with no matching opening tag")
+            return
+        top = self.stack.pop()
+        if top != tag_l:
+            self.errors.append(f"Mismatched tag: expected </{top}>, got </{tag}>")
+
+    def validate(self, text: str) -> tuple[bool, str]:
+        # Quick sanity check for unclosed '<' like '<b>hello'
+        try:
+            self.feed(text)
+            self.close()
+        except Exception as e:
+            return False, f"HTML parse error: {e}"
+        if self.errors:
+            return False, self.errors[0]
+        if self.stack:
+            return False, f"Unclosed tag(s): {', '.join(f'<{t}>' for t in self.stack)}"
+        return True, "OK"
+
+
+def validate_template_format(template: str, sample_vars: dict = None) -> tuple[bool, str]:
+    """Validates that brace placeholders in a template can be formatted without syntax errors."""
+    try:
+        str(template).format_map(SafeDict(**(sample_vars or {})))
+        return True, "OK"
+    except Exception as e:
+        return False, f"Invalid placeholder syntax: {e}. Escape literal braces as '{{{{' and '}}}}'."
+
+
+def validate_html_and_length(text: str, max_len: int = 4096, allow_html: bool = True) -> tuple[bool, str]:
+    if not text or not text.strip():
+        return False, "Message text cannot be empty."
+    if len(text) > max_len:
+        return False, f"Message is too long ({len(text)}/{max_len} characters)."
+    if not allow_html:
+        if re.search(r"<[^>]+>", text):
+            return False, "Telegram alert popups do not support HTML tags. Use plain text only."
+        return True, "OK"
+    # Check unmatched angle brackets outside valid entities
+    open_brackets = text.count("<")
+    close_brackets = text.count(">")
+    if open_brackets != close_brackets:
+        return False, "Unbalanced '<' and '>' brackets detected. Escape literal '<' as &lt; and '>' as &gt;."
+    validator = _TelegramHTMLValidator()
+    ok, err = validator.validate(text)
+    if not ok:
+        return False, err
+    return True, "OK"
+
+
+MESSAGE_CATEGORIES = [
+    ("onboarding", "🚀 Onboarding & Verification"),
+    ("player", "🎬 Video Player & Navigation"),
+    ("gates", "🔒 Gates, Tokens & Monetization"),
+    ("profile", "👤 Profile, Downloads & Share"),
+    ("uploads", "📤 Referrals & Uploads"),
+]
+
+# Each message entry defines: category, title, where_used, max_len, placeholders, sample_vars, default_text, buttons
+def _build_unlock_buttons(include_ad: bool = True, ssrb_label: str = "🔐 Human Verification") -> list[dict]:
+    """Builds the standard unlock/monetization button list for gate screens."""
+    btns = [
+        {"id": "bank", "label": "🔋 Activate Token (Bank: {banked_count})", "type": "special_bank", "value": "activate_bank_token", "row": 0, "enabled": True},
+    ]
+    if include_ad:
+        btns.append({"id": "ad", "label": "🔓 Unlock {token_access_hours}-Hour Access (Watch Ad)", "type": "url", "value": "{ad_url}", "row": 1, "enabled": True})
+    btns.extend([
+        {"id": "ssrb", "label": ssrb_label, "type": "url", "value": "{ssrb_link}", "row": 2 if include_ad else 1, "enabled": True},
+        {"id": "upload", "label": "📤 Upload & Earn", "type": "callback", "value": "upload_btn", "row": 2, "enabled": True},
+        {"id": "vip", "label": "🔴 Get Red Token", "type": "url", "value": "{buy_url}", "row": 3, "enabled": True},
+        {"id": "refer", "label": "🔗 Refer & Earn", "type": "callback", "value": "refer_and_earn_inline", "row": 4, "enabled": True},
+        {"id": "refresh", "label": "🔄 Refresh Status", "type": "callback", "value": "reload_pending_content", "row": 5, "enabled": True},
+    ])
+    return btns
+
+
+MESSAGE_REGISTRY = {
+    # --- A. Onboarding & Verification ---
+    "age_verification": {
+        "category": "onboarding",
+        "title": "Age Verification (18+)",
+        "where_used": "Sent on /start before age verification is completed.",
+        "max_len": 4096,
+        "placeholders": ["privacy_policy_url"],
+        "sample_vars": {"privacy_policy_url": "https://t.me/privacy_policy7/6"},
+        "default_text": (
+            "🔞 <b>Age Verification &amp; Content Warning</b>\n\n"
+            "This bot contains adult-oriented or mature content intended strictly for users aged <b>18 years or older</b>.\n\n"
+            "By continuing, you confirm that you are <b>18+</b> and agree to our Privacy Policy.\n\n"
+            "Do you confirm that you are 18 years or older?"
+        ),
+        "buttons": [
+            {"id": "yes", "label": "✅ Yes, I am 18+", "type": "callback", "value": "age_yes", "row": 0, "enabled": True},
+            {"id": "no", "label": "❌ No, Exit", "type": "callback", "value": "age_no", "row": 0, "enabled": True},
+            {"id": "privacy", "label": "📄 Privacy Policy", "type": "url", "value": "{privacy_policy_url}", "row": 1, "enabled": True},
+        ],
+    },
+    "age_denied": {
+        "category": "onboarding",
+        "title": "Age Denied Screen",
+        "where_used": "Shown when a user taps ❌ No on age verification.",
+        "max_len": 4096,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": (
+            "🚫 <b>Access Denied</b>\n\n"
+            "You must be 18 years or older to use this bot.\n\n"
+            "<i>If you selected this by mistake, tap the button below to try again.</i>"
+        ),
+        "buttons": [
+            {"id": "retry", "label": "🔄 Try Verification Again", "type": "callback", "value": "age_retry", "row": 0, "enabled": True},
+        ],
+    },
+    "force_subscribe": {
+        "category": "onboarding",
+        "title": "Force Subscribe Prompt",
+        "where_used": "Sent when an existing user hasn't joined required FSub channels.",
+        "max_len": 4096,
+        "placeholders": ["first_name"],
+        "sample_vars": {"first_name": "Alex"},
+        "default_text": (
+            "⚠️ <b>Access Requirement</b> ⚠️\n\n"
+            "To enjoy our exclusive collection, you need to join our updates channels first.\n\n"
+            "Please join the channels listed below, then tap the <b>🔄 Try Again</b> button to unlock full access! 🚀"
+        ),
+        "buttons": [
+            {"id": "try_again", "label": "🔄 Try Again", "type": "callback", "value": "check_join_status", "row": 1, "enabled": True},
+        ],
+    },
+    "force_subscribe_new_user": {
+        "category": "onboarding",
+        "title": "Force Sub (New User)",
+        "where_used": "Sent on /start for brand-new users who still need to join FSub channels.",
+        "max_len": 4096,
+        "placeholders": ["first_name", "fsub_action_note"],
+        "sample_vars": {"first_name": "Alex", "fsub_action_note": "To watch the video you requested, you just need to join our updates channels first.\n\nOnce joined, tap the <b>🔄 Try Again</b> button below and I will immediately deliver your video! 🚀"},
+        "default_text": (
+            "✨ <b>Welcome {first_name} to our Spicy Collection!</b> 🌶️\n\n"
+            "{fsub_action_note}"
+        ),
+        "buttons": [
+            {"id": "try_again", "label": "🔄 Try Again", "type": "callback", "value": "check_join_status", "row": 1, "enabled": True},
+        ],
+    },
+    "welcome_new_user": {
+        "category": "onboarding",
+        "title": "Welcome (New User)",
+        "where_used": "Sent on /start for new users with no deep link.",
+        "max_len": 4096,
+        "placeholders": ["first_name"],
+        "sample_vars": {"first_name": "Alex"},
+        "default_text": (
+            "✨ <b>Welcome {first_name}!</b> 🌶️\n\n"
+            "Your account is ready! Tap <b>🎞️ Get Video</b> below to start watching right away."
+        ),
+        "buttons": [
+            {"id": "watch", "label": "🎬 Watch Now", "type": "callback", "value": "get_default_video", "row": 0, "enabled": True},
+        ],
+    },
+    "welcome_returning_user": {
+        "category": "onboarding",
+        "title": "Welcome (Returning User)",
+        "where_used": "Sent on /start for existing users with no deep link.",
+        "max_len": 4096,
+        "placeholders": ["first_name"],
+        "sample_vars": {"first_name": "Alex"},
+        "default_text": (
+            "👋 <b>Welcome back, {first_name}!</b> 🍿\n\n"
+            "Ready for more? Tap <b>🎞️ Get Video</b> or pick an option below!"
+        ),
+        "buttons": [
+            {"id": "watch", "label": "🎬 Get Video", "type": "callback", "value": "get_default_video", "row": 0, "enabled": True},
+        ],
+    },
+
+    # --- B. Video Player & Navigation ---
+    "video_caption_main": {
+        "category": "player",
+        "title": "Video Caption (Main)",
+        "where_used": "Video player caption for Get Video and category browsing.",
+        "max_len": 1024,
+        "placeholders": ["category", "position", "total", "like_ratio", "custom_caption_block"],
+        "sample_vars": {"category": "Trending", "position": 3, "total": 120, "like_ratio": 87, "custom_caption_block": "📝 <i>Sample caption</i>\n"},
+        "default_text": (
+            "🎬 <b>Now Playing: {category} Collection</b>\n"
+            "📦 <code>#{position}/{total}</code> • ❤️ <code>{like_ratio}% liked</code>\n"
+            "{custom_caption_block}"
+        ),
+        "buttons": [],
+    },
+    "video_caption_saved": {
+        "category": "player",
+        "title": "Video Caption (Saved)",
+        "where_used": "Video player caption when browsing Saved Videos.",
+        "max_len": 1024,
+        "placeholders": ["category", "position", "total", "custom_caption_block"],
+        "sample_vars": {"category": "Favorites", "position": 1, "total": 5, "custom_caption_block": ""},
+        "default_text": (
+            "🔖 <b>Saved Videos: {category} Collection</b>\n"
+            "📦 <code>#{position}/{total}</code>\n"
+            "{custom_caption_block}"
+        ),
+        "buttons": [],
+    },
+    "video_caption_batch": {
+        "category": "player",
+        "title": "Video Caption (Batch)",
+        "where_used": "Video player caption for Batch Playlists and Full Collections.",
+        "max_len": 1024,
+        "placeholders": ["position", "total", "custom_caption_block"],
+        "sample_vars": {"position": 2, "total": 10, "custom_caption_block": ""},
+        "default_text": (
+            "🎬 <b>Batch Playlist</b>\n"
+            "📦 <code>#{position}/{total}</code>\n"
+            "{custom_caption_block}"
+        ),
+        "buttons": [],
+    },
+    "video_caption_shared": {
+        "category": "player",
+        "title": "Video Caption (Shared)",
+        "where_used": "Video player caption when opening a ?start=video_... link.",
+        "max_len": 1024,
+        "placeholders": ["custom_caption_block"],
+        "sample_vars": {"custom_caption_block": ""},
+        "default_text": (
+            "🔗 <b>Shared Video</b>\n"
+            "🍿 <i>Enjoy your watch!</i>\n"
+            "{custom_caption_block}"
+        ),
+        "buttons": [],
+    },
+    "video_expired": {
+        "category": "player",
+        "title": "Video Expired Notice",
+        "where_used": "Sent when MENU_EXPIRY_MINUTES passes or on bot shutdown.",
+        "max_len": 4096,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": "⏳ Video Expired!\nTap below to get a new video.",
+        "buttons": [
+            {"id": "get_vid", "label": "Get Video", "type": "callback", "value": "get_default_video", "row": 0, "enabled": True},
+        ],
+    },
+    "post_video_nudge": {
+        "category": "player",
+        "title": "Post-Deep-Link Nudge",
+        "where_used": "Follow-up message sent after delivering a shared/batch/getvideo deep link.",
+        "max_len": 4096,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": "🍿 <b>Enjoying the video?</b> Tap <b>'👀 Watch More'</b> below or use the keyboard to browse unlimited content instantly! 🚀",
+        "buttons": [],
+    },
+    "end_of_list_popup": {
+        "category": "player",
+        "title": "End of List Popup",
+        "where_used": "Alert popup shown when clicking Next on the last video in a menu (plain text only).",
+        "max_len": 200,
+        "allow_html": False,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": "✨ You've watched all the videos from this menu! ✨\n\nTo watch more videos like this, click 'Watch More'.",
+        "buttons": [],
+    },
+    "main_keyboard_labels": {
+        "category": "player",
+        "title": "Main Keyboard Labels",
+        "where_used": "Controls the 3 Reply Keyboard button labels (Get Video / Profile / Saved Videos).",
+        "max_len": 4096,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": "🎛️ Use the buttons below to browse, check your profile, or open saved videos.",
+        "buttons": [
+            {"id": "kb_get_video", "label": "🎞️ Get Video", "type": "reply_label", "value": "get_video", "row": 0, "enabled": True},
+            {"id": "kb_profile", "label": "👤 Profile", "type": "reply_label", "value": "profile", "row": 1, "enabled": True},
+            {"id": "kb_saved", "label": "🔖 Saved Videos", "type": "reply_label", "value": "saved", "row": 1, "enabled": True},
+        ],
+    },
+
+    # --- C. Gates, Tokens & Monetization ---
+    "access_limit_reached": {
+        "category": "gates",
+        "title": "Daily Limit / Ad Unlock",
+        "where_used": "Sent when daily free videos/scrolls run out and shortener is ON.",
+        "max_len": 4096,
+        "placeholders": ["token_access_hours"],
+        "sample_vars": {"token_access_hours": 6},
+        "default_text": (
+            "🔒 <b>Daily Free Limit Reached!</b>\n\n"
+            "Watch 1 quick ad to unlock <b>{token_access_hours} hours</b> of full access, verify as human, upload to earn, or upgrade to Red Token (VIP)! 🚀"
+        ),
+        "buttons": _build_unlock_buttons(include_ad=True),
+    },
+    "token_earning_shortener_off": {
+        "category": "gates",
+        "title": "Unlock Screen (Shortener OFF)",
+        "where_used": "Shown in token-earning/limit screens when URL shortener is disabled.",
+        "max_len": 4096,
+        "placeholders": ["token_access_hours"],
+        "sample_vars": {"token_access_hours": 6},
+        "default_text": (
+            "✨ <b>Almost there! Just one quick step...</b>\n\n"
+            "Please verify you're human to instantly unlock the next video and keep watching! ❤️"
+        ),
+        "buttons": _build_unlock_buttons(include_ad=False, ssrb_label="✅ Verify You're Human"),
+    },
+    "token_earning_pending": {
+        "category": "gates",
+        "title": "Pending Content Locked",
+        "where_used": "Shown when opening a locked shared video link without access.",
+        "max_len": 4096,
+        "placeholders": ["token_access_hours"],
+        "sample_vars": {"token_access_hours": 6},
+        "default_text": (
+            "🔒 <b>Access Token Required!</b>\n\n"
+            "To continue watching the video you requested, please complete human verification or watch a quick ad.\n\n"
+            "👉 Once done, click the <b>🔄 Refresh Status</b> button below to instantly view your video! 🍿"
+        ),
+        "buttons": _build_unlock_buttons(include_ad=True),
+    },
+    "token_earning_info": {
+        "category": "gates",
+        "title": "Token Earning Info Screen",
+        "where_used": "Shown when a non-token user hits a token-gated action.",
+        "max_len": 4096,
+        "placeholders": ["token_access_hours"],
+        "sample_vars": {"token_access_hours": 6},
+        "default_text": (
+            "💡 Information \n\n"
+            " Here's how to get your token! 🚀 \n\n"
+            " Hey 💕 unlimited money hack, \n\n"
+            " Your Ads token is expired. Please refresh your token by clicking the button below and try again. 👇 \n\n"
+            " Token Timeout: {token_access_hours} hours ⏰ \n\n"
+            " What is a token? \n\n"
+            " This is an ads token. If you pass 1 ad, you can use the bot for {token_access_hours} hours after passing the ad. It's that simple! ✨ \n\n"
+            " ‼️ APPLE/IPHONE USERS: Copy the token link and open it in a Chrome browser for best experience. 🍎"
+        ),
+        "buttons": _build_unlock_buttons(include_ad=True),
+    },
+    "vip_upsell_message": {
+        "category": "gates",
+        "title": "VIP Upsell Screen",
+        "where_used": "Shown when a VIP-gated action (e.g. Download) is blocked.",
+        "max_len": 4096,
+        "placeholders": ["paybot_label", "buy_url", "trial_price", "month_price"],
+        "sample_vars": {"paybot_label": "@ShareSins_paybot", "buy_url": "https://t.me/ShareSins_paybot?start", "trial_price": 33, "month_price": 99},
+        "default_text": (
+            "✨ <b>Unlock Red Token (VIP Access)</b> ✨\n\n"
+            "Elevate your viewing experience with full unlimited access and VIP privileges:\n\n"
+            "⚡ <b>Direct Video Downloads</b> — Save &amp; forward media without any restrictions.\n"
+            "📂 <b>Full Category Access</b> — Browse all exclusive categories freely.\n"
+            "🚫 <b>Ad-Free Streaming</b> — Enjoy non-stop viewing without ad verification.\n"
+            "🔖 <b>Unlimited Bookmarks</b> — Save your favorite videos forever.\n"
+            "🚀 <b>Priority High-Speed Delivery</b> — Faster loading &amp; buffer-free playback.\n\n"
+            "🛒 <b>How to Upgrade:</b>\n"
+            "Click the button below to purchase your VIP pass directly via <b>{paybot_label}</b>!"
+        ),
+        "buttons": [
+            {"id": "buy_vip", "label": "💎 Purchase Red Token ({paybot_label})", "type": "url", "value": "{buy_url}", "row": 0, "enabled": True},
+        ],
+    },
+    "category_locked_vip": {
+        "category": "gates",
+        "title": "Category Locked Screen",
+        "where_used": "Shown when a user without category permission clicks a specific category.",
+        "max_len": 4096,
+        "placeholders": ["category", "paybot_label", "buy_url"],
+        "sample_vars": {"category": "Trending", "paybot_label": "@ShareSins_paybot", "buy_url": "https://t.me/ShareSins_paybot?start"},
+        "default_text": (
+            "🔒 <b>Category Locked (VIP Feature)</b>\n\n"
+            "Selecting specific categories is an exclusive <b>Red Token (VIP)</b> feature.\n\n"
+            "As a free member, you can watch unlimited videos from our <b>Default (All)</b> collection anytime! 🍿"
+        ),
+        "buttons": [
+            {"id": "upgrade", "label": "💎 Upgrade to VIP ({paybot_label})", "type": "url", "value": "{buy_url}", "row": 0, "enabled": True},
+            {"id": "free", "label": "🍿 Continue Watching Free Videos", "type": "callback", "value": "get_default_video", "row": 1, "enabled": True},
+        ],
+    },
+    "token_refresh_success": {
+        "category": "gates",
+        "title": "Token Refresh Success",
+        "where_used": "Sent when a user completes a shortener token refresh link.",
+        "max_len": 4096,
+        "placeholders": ["bonus"],
+        "sample_vars": {"bonus": 1},
+        "default_text": "🎉 <b>Success!</b> You got {bonus} token. It has been added to your bank. Activate it whenever you need access! 🏦",
+        "buttons": [],
+    },
+    "token_bypass_detected": {
+        "category": "gates",
+        "title": "Shortener Bypass Detected",
+        "where_used": "Sent when a user finishes the shortener faster than BYPASS_LIMIT_SECONDS.",
+        "max_len": 4096,
+        "placeholders": ["new_ad_url"],
+        "sample_vars": {"new_ad_url": "https://example.com/ad"},
+        "default_text": "⚠️ <b>Bypass detected!</b> Your access link has been blocked.\n\nPlease try again with this new link:",
+        "buttons": [
+            {"id": "retry_ad", "label": "🔓 Try New Link", "type": "url", "value": "{new_ad_url}", "row": 0, "enabled": True},
+        ],
+    },
+    "ssrb_verification_success": {
+        "category": "gates",
+        "title": "Human Verify Success",
+        "where_used": "Sent when monitor_ssrb_verifications grants an SSRB access token.",
+        "max_len": 4096,
+        "placeholders": ["hours"],
+        "sample_vars": {"hours": 6},
+        "default_text": "✅ <b>Verification Successful!</b>\n\nYou now have active access to the bot for <b>{hours} hours</b>. Enjoy your watch! 🍿",
+        "buttons": [],
+    },
+
+    # --- D. Profile, Downloads, Bookmarks & Sharing ---
+    "download_video_caption": {
+        "category": "profile",
+        "title": "Download Video Caption",
+        "where_used": "Caption attached to temporary downloaded videos.",
+        "max_len": 1024,
+        "placeholders": ["delete_minutes", "delete_seconds"],
+        "sample_vars": {"delete_minutes": 10, "delete_seconds": 600},
+        "default_text": (
+            "⏳ <b>Temporary Download Generated!</b>\n\n"
+            "This video will be automatically deleted in <b>{delete_minutes} minutes</b> to protect privacy. "
+            "Please save, download, or forward it now! 🚀"
+        ),
+        "buttons": [],
+    },
+    "download_autodelete_notice": {
+        "category": "profile",
+        "title": "Download Deleted Notice",
+        "where_used": "Sent after a temporary downloaded video auto-deletes.",
+        "max_len": 4096,
+        "placeholders": ["delete_minutes"],
+        "sample_vars": {"delete_minutes": 10},
+        "default_text": "🗑️ <b>The downloaded video has been auto-deleted to protect content privacy.</b>",
+        "buttons": [],
+    },
+    "share_link_message": {
+        "category": "profile",
+        "title": "Share & Earn Message",
+        "where_used": "Sent when a user taps 📤 Share on a video.",
+        "max_len": 4096,
+        "placeholders": ["referral_bonus", "share_link"],
+        "sample_vars": {"referral_bonus": 1, "share_link": "https://t.me/bot?start=video_demo_123"},
+        "default_text": (
+            "✨ <b>Share &amp; Earn Rewards!</b> 🎁\n\n"
+            "Send this unique link to your friends or post it in groups! "
+            "When a new user joins, you instantly get <b>{referral_bonus} Red Token</b>! 🚀\n\n"
+            "🔗 <code>{share_link}</code>"
+        ),
+        "buttons": [],
+    },
+    "profile_template": {
+        "category": "profile",
+        "title": "Profile Dashboard",
+        "where_used": "Sent on /profile or 👤 Profile button.",
+        "max_len": 4096,
+        "placeholders": [
+            "user_status", "tokens_count", "banked_tokens", "total_scrolls",
+            "save_limit_display", "referral_count", "next_milestone",
+            "ref_link", "milestones_list"
+        ],
+        "sample_vars": {
+            "user_status": "✨ Free User", "tokens_count": 1, "banked_tokens": 0,
+            "total_scrolls": 10, "save_limit_display": "2 / 5", "referral_count": 3,
+            "next_milestone": "<code>3/5</code>",
+            "ref_link": "https://t.me/bot?start=ref_123",
+            "milestones_list": "• 5 Referrals → 1 Day VIP\n• 10 Referrals → 3 Days VIP"
+        },
+        "default_text": (
+            "👤 <b>Your Profile</b> — {user_status}\n\n"
+            "🪙 <b>Tokens:</b> <code>{tokens_count}</code> active • <code>{banked_tokens}</code> banked\n"
+            "📜 <b>Scrolls:</b> <code>{total_scrolls}</code>  |  🔖 <b>Saved:</b> <code>{save_limit_display}</code>\n"
+            "👥 <b>Referrals:</b> <code>{referral_count}</code>  •  🎯 <b>Next:</b> {next_milestone}\n\n"
+            "🔗 <b>Invite Link</b> <i>(tap to copy)</i>:\n"
+            "<code>{ref_link}</code>\n\n"
+            "🏆 <b>Milestone Rewards:</b>\n"
+            "{milestones_list}"
+        ),
+        "buttons": [
+            {"id": "bank", "label": "🔋 Activate Token ({banked_count})", "type": "special_bank", "value": "activate_bank_token", "row": 0, "enabled": True},
+            {"id": "vip", "label": "🔴 Get Red Token", "type": "url", "value": "{buy_url}", "row": 1, "enabled": True},
+            {"id": "upload", "label": "📤 Upload & Earn", "type": "callback", "value": "upload_btn", "row": 1, "enabled": True},
+        ],
+    },
+    "saved_empty": {
+        "category": "profile",
+        "title": "Saved Library Empty",
+        "where_used": "Sent when opening Saved Videos with no bookmarked videos.",
+        "max_len": 4096,
+        "placeholders": [],
+        "sample_vars": {},
+        "default_text": (
+            "🔖 <b>Your Saved Library is Empty</b>\n\n"
+            "You haven't bookmarked any videos yet!\n\n"
+            "💡 <b>How to save videos:</b>\n"
+            "While watching any video, tap the <b>🔖 Save Video</b> button below the video player. Your saved videos will appear right here!"
+        ),
+        "buttons": [
+            {"id": "watch", "label": "🎬 Watch Videos Now", "type": "callback", "value": "get_default_video", "row": 0, "enabled": True},
+        ],
+    },
+    "help_message": {
+        "category": "profile",
+        "title": "User /help Message",
+        "where_used": "Sent on /help command.",
+        "max_len": 4096,
+        "placeholders": ["first_name", "buy_url"],
+        "sample_vars": {"first_name": "Alex", "buy_url": "https://t.me/ShareSins_paybot?start"},
+        "default_text": (
+            "👋 <b>Hey {first_name}! Here's how to use the bot:</b> 📚\n\n"
+            "• <b>🎞️ Get Video</b>: Browse, watch, and discover spicy content on-demand.\n"
+            "• <b>👤 Profile</b>: Check your status, session tokens, scrolls remaining, and referrals.\n"
+            "• <b>🔖 Saved Videos</b>: View or manage your personalized bookmark collection.\n\n"
+            "💡 <i>Have any issues or questions? Click below to contact our support team. Enjoy! 🌶️</i>"
+        ),
+        "buttons": [
+            {"id": "support", "label": "💬 Support", "type": "url", "value": "{buy_url}", "row": 0, "enabled": True},
+        ],
+    },
+
+    # --- E. Referrals & Uploads ---
+    "referral_bonus_notify": {
+        "category": "uploads",
+        "title": "Referral Bonus Notify",
+        "where_used": "Sent to a referrer when a new user joins via their link.",
+        "max_len": 4096,
+        "placeholders": ["first_name", "referral_bonus"],
+        "sample_vars": {"first_name": "Alex", "referral_bonus": 1},
+        "default_text": "🎉 <b>Referral Bonus!</b> Your friend, {first_name}, joined! You've received {referral_bonus} token. 🤩",
+        "buttons": [],
+    },
+    "referral_milestone_notify": {
+        "category": "uploads",
+        "title": "Referral Milestone Notify",
+        "where_used": "Sent to a referrer when reaching a referral milestone tier.",
+        "max_len": 4096,
+        "placeholders": ["tier_label", "req_count", "days"],
+        "sample_vars": {"tier_label": "Tier 5", "req_count": 5, "days": 1},
+        "default_text": (
+            "🏆 <b>Referral Milestone Reached!</b> ({tier_label}) 🎉\n\n"
+            "Outstanding job! You have reached <b>{req_count} successful referrals</b>.\n\n"
+            "🎁 As a reward, you have been granted <b>{days} Days of unlimited Red Token Access</b> for free! Enjoy your ad-free, download-ready experience! 🔴"
+        ),
+        "buttons": [],
+    },
+    "upload_instructions": {
+        "category": "uploads",
+        "title": "Upload Instructions",
+        "where_used": "Sent on /upload or Upload & Earn button.",
+        "max_len": 4096,
+        "placeholders": ["scrolls_amount"],
+        "sample_vars": {"scrolls_amount": 20},
+        "default_text": (
+            "📤 <b>Contribute &amp; Earn!</b> 🌶️\n\n"
+            "Share your videos to earn exclusive access tokens! 🎁\n\n"
+            "<b>Steps:</b>\n"
+            "1. Tap '📤 Send Video Now' below to pick a category.\n"
+            "2. Send your video(s) directly to this chat.\n\n"
+            "⚡ <b>Instant Reward:</b> You get <b>{scrolls_amount} scrolls</b> immediately for each upload! ⏳"
+        ),
+        "buttons": [
+            {"id": "start_upl", "label": "📤 Send Video Now", "type": "callback", "value": "upl_start_cat", "row": 0, "enabled": True},
+        ],
+    },
+    "upload_received_status": {
+        "category": "uploads",
+        "title": "Upload Progress Status",
+        "where_used": "Live-updating status message while user submits upload videos.",
+        "max_len": 4096,
+        "placeholders": ["session_count", "max_session", "category", "scrolls_amount", "reward_line"],
+        "sample_vars": {"session_count": 1, "max_session": 10, "category": "Default", "scrolls_amount": 20, "reward_line": "🎁 <b>Instant Reward:</b> <code>+20 Temporary Scrolls added!</code>"},
+        "default_text": (
+            "📤 <b>Upload Received! ({session_count}/{max_session} in this session)</b>\n\n"
+            "🗂️ <b>Category:</b> <code>{category}</code>\n"
+            "{reward_line}\n\n"
+            "💡 <i>You can keep sending more videos directly here, or simply stop whenever you're done. We will review them shortly!</i>"
+        ),
+        "buttons": [],
+    },
+    "upload_approved": {
+        "category": "uploads",
+        "title": "Upload Approved Notify",
+        "where_used": "Sent to the uploader when an admin approves their video.",
+        "max_len": 4096,
+        "placeholders": ["goal_header", "category", "reward_text", "video_share_link"],
+        "sample_vars": {"goal_header": "", "category": "Trending", "reward_text": "Reward: <b>2.0 hours</b> token added!\n", "video_share_link": "https://t.me/bot?start=video_demo_123"},
+        "default_text": (
+            "{goal_header}"
+            "🎉 <b>Good News! Your video has been approved!</b>\n\n"
+            "Category: <code>{category}</code>\n"
+            "{reward_text}\n"
+            "🔗 <b>Your Video Link:</b>\n<code>{video_share_link}</code>\n\n"
+            "💡 You can earn more by referring users with this link! 🤝\n\n"
+            "Thank you for contributing to the community! ❤️"
+        ),
+        "buttons": [],
+    },
+    "upload_rejected": {
+        "category": "uploads",
+        "title": "Upload Rejected Notify",
+        "where_used": "Sent to the uploader when an admin rejects their video.",
+        "max_len": 4096,
+        "placeholders": ["reason"],
+        "sample_vars": {"reason": "Low Quality"},
+        "default_text": (
+            "❌ <b>Your video contribution was not approved.</b>\n\n"
+            "Reason: <code>{reason}</code>\n"
+            "Feel free to contribute other high-quality videos! ✨"
+        ),
+        "buttons": [],
+    },
+}
+MESSAGE_KEYS_LIST = list(MESSAGE_REGISTRY.keys())
+
+GATE_REQUIREMENTS = [
+    ("free", "🆓 Anyone (Free)"),
+    ("free_quota", "📊 Daily Free / Scrolls"),
+    ("any_token_or_vip", "🪙 Any Token or VIP"),
+    ("active_token_only", "⚡ Active Token or VIP"),
+    ("vip_only", "🔴 VIP Only"),
+    ("scroll_cost_n", "📜 Costs N Scrolls"),
+]
+
+GATE_ACTIONS = [
+    ("vip_upsell", "💎 VIP Upgrade Screen"),
+    ("shortener_unlock", "🔗 Ad / Unlock Screen"),
+    ("human_verification", "🔐 Human Verify Screen"),
+    ("upload_earn", "📤 Upload & Earn Screen"),
+    ("category_locked_vip", "🔒 Category Locked Screen"),
+    ("custom_message", "📝 Custom Message"),
+]
+
+# Default Gate Policies matching original bot behavior, editable live via /setmsg
+GATE_POLICIES = {
+    "on_download_click": {
+        "title": "📥 Download Button Click",
+        "desc": "Triggered when a user taps '📥 Download' on a video.",
+        "requirement": "any_token_or_vip",
+        "action": "shortener_unlock",
+        "custom_msg_key": "access_limit_reached",
+        "scroll_cost": 2,
+        "alert_text": "🔒 Unlock required to download!",
+    },
+    "on_category_click": {
+        "title": "🗂️ Specific Category Click",
+        "desc": "Triggered when a user selects any non-default category.",
+        "requirement": "any_token_or_vip",
+        "action": "shortener_unlock",
+        "custom_msg_key": "access_limit_reached",
+        "scroll_cost": 1,
+        "alert_text": "🔒 Unlock required to switch categories!",
+    },
+    "on_saved_videos_click": {
+        "title": "🔖 Saved Videos Click",
+        "desc": "Triggered when a user opens '🔖 Saved Videos'.",
+        "requirement": "any_token_or_vip",
+        "action": "shortener_unlock",
+        "custom_msg_key": "token_earning_info",
+        "scroll_cost": 1,
+        "alert_text": "🔒 Access Token Required!",
+    },
+    "on_batch_next_click": {
+        "title": "🎬 Batch Playlist Next",
+        "desc": "Triggered when a free user clicks Next in a Batch Playlist.",
+        "requirement": "any_token_or_vip",
+        "action": "shortener_unlock",
+        "custom_msg_key": "token_earning_info",
+        "scroll_cost": 1,
+        "alert_text": "Human verification required! 🔐",
+    },
+    "on_daily_limit_hit": {
+        "title": "🎞️ Video Browse / Daily Limit",
+        "desc": "Triggered on Get Video / Next Video / Watch More when free quota is checked.",
+        "requirement": "free_quota",
+        "action": "shortener_unlock",
+        "custom_msg_key": "access_limit_reached",
+        "scroll_cost": 1,
+        "alert_text": "Human verification required! 🔐",
+    },
+    "on_shared_video_click": {
+        "title": "🔗 Shared Video Deep Link",
+        "desc": "Triggered when opening a ?start=video_... deep link.",
+        "requirement": "free_quota",
+        "action": "shortener_unlock",
+        "custom_msg_key": "token_earning_pending",
+        "scroll_cost": 1,
+        "alert_text": "🔒 Access Token Required!",
+    },
+}
+GATE_KEYS_LIST = list(GATE_POLICIES.keys())
+
+_DYNAMIC_MESSAGES = {}
+_DYNAMIC_GATES = copy.deepcopy(GATE_POLICIES)
+
+
+def initialize_messages_and_gates():
+    """Loads custom message templates and feature gate overrides from MongoDB and seeds missing docs."""
+    global _DYNAMIC_MESSAGES, _DYNAMIC_GATES
+    now = datetime.now(timezone.utc)
+
+    msg_doc = settings_collection.find_one({'_id': 'dynamic_messages'})
+    if not msg_doc or not isinstance(msg_doc.get('messages'), dict):
+        _DYNAMIC_MESSAGES = {}
+        settings_collection.update_one(
+            {'_id': 'dynamic_messages'},
+            {'$setOnInsert': {'messages': {}, 'created_at': now}, '$set': {'updated_at': now}},
+            upsert=True
+        )
+    else:
+        _DYNAMIC_MESSAGES = msg_doc['messages']
+
+    gate_doc = settings_collection.find_one({'_id': 'feature_gates'})
+    stored_gates = gate_doc.get('gates', {}) if (gate_doc and isinstance(gate_doc.get('gates'), dict)) else {}
+    _DYNAMIC_GATES = copy.deepcopy(GATE_POLICIES)
+    to_seed_gates = {}
+    for gk, default_policy in GATE_POLICIES.items():
+        if gk in stored_gates and isinstance(stored_gates[gk], dict):
+            _DYNAMIC_GATES[gk].update(stored_gates[gk])
+        else:
+            to_seed_gates[f'gates.{gk}'] = copy.deepcopy(default_policy)
+
+    if not gate_doc or to_seed_gates:
+        to_seed_gates['updated_at'] = now
+        settings_collection.update_one(
+            {'_id': 'feature_gates'},
+            {'$set': to_seed_gates, '$setOnInsert': {'created_at': now}},
+            upsert=True
+        )
+
+
+def get_msg_entry(key: str) -> dict:
+    base = copy.deepcopy(MESSAGE_REGISTRY.get(key, {}))
+    base["key"] = key
+    override = _DYNAMIC_MESSAGES.get(key)
+    if isinstance(override, dict):
+        if "text" in override and override["text"] is not None:
+            base["text"] = override["text"]
+        else:
+            base["text"] = base.get("default_text", "")
+        if "buttons" in override and isinstance(override["buttons"], list):
+            # Merge button overrides by id while preserving registry order/types
+            over_map = {b.get("id"): b for b in override["buttons"] if isinstance(b, dict)}
+            merged_btns = []
+            for btn in base.get("buttons", []):
+                bid = btn.get("id")
+                if bid in over_map:
+                    merged_btn = dict(btn)
+                    for field in ("label", "value", "enabled"):
+                        if field in over_map[bid]:
+                            merged_btn[field] = over_map[bid][field]
+                    merged_btns.append(merged_btn)
+                else:
+                    merged_btns.append(btn)
+            base["buttons"] = merged_btns
+        base["is_customized"] = bool(override.get("text") is not None or override.get("buttons"))
+    else:
+        base["text"] = base.get("default_text", "")
+        base["is_customized"] = False
+    return base
+
+
+_MAIN_KB_PREVIOUS_LABELS = [
+    {"🎞️ Get Video"},
+    {"👤 Profile"},
+    {"🔖 Saved Videos"},
+]
+
+
+def _record_main_kb_previous_labels():
+    labels = get_main_keyboard_labels()
+    for i, lbl in enumerate(labels):
+        if lbl:
+            _MAIN_KB_PREVIOUS_LABELS[i].add(lbl)
+
+
+def save_msg_override(key: str, text: str = None, buttons: list = None):
+    if key == "main_keyboard_labels" and buttons is not None:
+        _record_main_kb_previous_labels()
+    current = copy.deepcopy(_DYNAMIC_MESSAGES.get(key, {}))
+    if text is not None:
+        current["text"] = text
+    if buttons is not None:
+        current["buttons"] = buttons
+    _DYNAMIC_MESSAGES[key] = current
+    settings_collection.update_one(
+        {'_id': 'dynamic_messages'},
+        {'$set': {f'messages.{key}': current, 'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+
+
+def reset_msg_override(key: str):
+    if key == "main_keyboard_labels":
+        _record_main_kb_previous_labels()
+    _DYNAMIC_MESSAGES.pop(key, None)
+    settings_collection.update_one(
+        {'_id': 'dynamic_messages'},
+        {'$unset': {f'messages.{key}': ""}, '$set': {'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+
+
+def get_gate_policy(gate_key: str) -> dict:
+    return copy.deepcopy(_DYNAMIC_GATES.get(gate_key, GATE_POLICIES.get(gate_key, {})))
+
+
+def save_gate_policy(gate_key: str, updates: dict):
+    if gate_key not in _DYNAMIC_GATES:
+        return
+    _DYNAMIC_GATES[gate_key].update(updates)
+    settings_collection.update_one(
+        {'_id': 'feature_gates'},
+        {'$set': {f'gates.{gate_key}': _DYNAMIC_GATES[gate_key], 'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+
+
+def reset_gate_policy(gate_key: str):
+    if gate_key not in GATE_POLICIES:
+        return
+    _DYNAMIC_GATES[gate_key] = copy.deepcopy(GATE_POLICIES[gate_key])
+    settings_collection.update_one(
+        {'_id': 'feature_gates'},
+        {'$unset': {f'gates.{gate_key}': ""}, '$set': {'updated_at': datetime.now(timezone.utc)}},
+        upsert=True
+    )
+
+
+def get_main_keyboard_labels() -> tuple[str, str, str]:
+    entry = get_msg_entry("main_keyboard_labels")
+    btns = {b["id"]: b.get("label", "") for b in entry.get("buttons", [])}
+    return (
+        btns.get("kb_get_video") or "🎞️ Get Video",
+        btns.get("kb_profile") or "👤 Profile",
+        btns.get("kb_saved") or "🔖 Saved Videos",
+    )
+
+
+def build_buttons_from_entry(entry: dict, **kwargs) -> InlineKeyboardMarkup | None:
+    """Builds an InlineKeyboardMarkup from a MESSAGE_REGISTRY entry, respecting enabled flags."""
+    rows = defaultdict(list)
+    user_id = kwargs.get("user_id")
+    is_unlock_screen = entry.get("key") in UNLOCK_SCREEN_KEYS
+    allowed_unlock = set(get_enabled_unlock_buttons()) if is_unlock_screen else None
+    for btn in entry.get("buttons", []):
+        if not btn.get("enabled", True):
+            continue
+        btype = btn.get("type")
+        if btype == "reply_label":
+            continue
+        raw_bid = btn.get("id")
+        canon_bid = _UNLOCK_BTN_ID_ALIAS.get(raw_bid, raw_bid)
+        if allowed_unlock is not None and canon_bid in {c for c, _ in UNLOCK_BUTTON_CHOICES}:
+            if canon_bid not in allowed_unlock:
+                continue
+        if btype == "special_bank":
+            if not user_id:
+                continue
+            banked_count = get_banked_tokens_count(user_id)
+            if banked_count <= 0:
+                continue
+            label = safe_format(btn.get("label", ""), banked_count=banked_count, **kwargs)
+            rows[btn.get("row", 0)].append(InlineKeyboardButton(label, callback_data=btn.get("value", "activate_bank_token")))
+            continue
+        # Hide VIP button globally when TOKEN_BUTTON_DISABLED is True
+        if raw_bid in ("vip", "buy_vip", "upgrade") and get_cfg_bool("TOKEN_BUTTON_DISABLED", False):
+            continue
+        # Hide Ad Unlock button when SHORTENER_DISABLED is True
+        if raw_bid == "ad" and get_cfg_bool("SHORTENER_DISABLED", False):
+            continue
+        label = safe_format(btn.get("label", ""), **kwargs)
+        val = safe_format(btn.get("value", ""), **kwargs)
+        if btype == "url":
+            if not val or not (val.startswith("http://") or val.startswith("https://") or val.startswith("tg://")):
+                continue
+            rows[btn.get("row", 0)].append(InlineKeyboardButton(label, url=val))
+        else:
+            rows[btn.get("row", 0)].append(InlineKeyboardButton(label, callback_data=val))
+
+    if not rows:
+        return None
+    keyboard = [rows[r] for r in sorted(rows.keys()) if rows[r]]
+    return InlineKeyboardMarkup(keyboard) if keyboard else None
+
+
+async def get_message(key: str, **kwargs) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Renders a dynamic message template and its configured inline buttons safely."""
+    entry = get_msg_entry(key)
+    # Inject common dynamic config variables automatically
+    ctx = dict(kwargs)
+    ctx.setdefault("token_access_hours", int(get_cfg_float("TOKEN_ACCESS_HOURS", 6.0)))
+    ctx.setdefault("paybot_label", get_cfg_str("PAYBOT_USERNAME_LABEL", "@ShareSins_paybot"))
+    ctx.setdefault("buy_url", get_cfg_str("BUY_BOT_URL", config.BUY_BOT_URL))
+    ctx.setdefault("privacy_policy_url", get_cfg_str("PRIVACY_POLICY_URL", "https://t.me/privacy_policy7/6"))
+    ctx.setdefault("trial_price", get_cfg_int("PREMIUM_TRIAL_PRICE_INR", 33))
+    ctx.setdefault("month_price", get_cfg_int("PREMIUM_MONTH_PRICE_INR", 99))
+    ctx.setdefault("referral_bonus", get_cfg_int("REFERRAL_BONUS", 1))
+    ctx.setdefault("bonus", get_cfg_int("REFRESH_BONUS", 1))
+    ctx.setdefault("scrolls_amount", UPLOAD_CONFIG.get("temp_scrolls_amount", 20))
+    if "user_id" in ctx and "ssrb_link" not in ctx:
+        ssrb_bot = get_cfg_str("VERIFICATION_BOT_USERNAME", "savefilesharebot").lstrip("@")
+        ctx["ssrb_link"] = f"https://t.me/{ssrb_bot}?start=verify_for_atdb_{ctx['user_id']}"
+
+    raw_text = entry.get("text", "")
+    formatted = safe_format(raw_text, **ctx)
+
+    # Validate rendered HTML before returning; fall back to default if broken
+    max_len = entry.get("max_len", 4096)
+    allow_html = entry.get("allow_html", True)
+    ok, _ = validate_html_and_length(formatted, max_len=max_len, allow_html=allow_html)
+    if not ok:
+        formatted = safe_format(entry.get("default_text", raw_text), **ctx)
+        if len(formatted) > max_len:
+            formatted = formatted[:max_len - 3] + "..."
+
+    if key in ("force_subscribe", "force_subscribe_new_user"):
+        buttons = build_force_subscribe_buttons(entry, **ctx)
+    else:
+        buttons = build_buttons_from_entry(entry, **ctx)
+
+    return formatted, buttons
+
+
+def build_force_subscribe_buttons(entry: dict = None, **kwargs) -> InlineKeyboardMarkup | None:
+    if not FORCE_SUB_CHANNELS:
+        return None
+    buttons = []
+    for channel_info in FORCE_SUB_CHANNELS:
+        buttons.append([InlineKeyboardButton(
+            f"📢 Join {channel_info.get('name', 'Updates Channel')}",
+            url=channel_info.get('link', 'https://t.me/telegram')
+        )])
+    try_again_label = "🔄 Try Again"
+    try_again_enabled = True
+    if entry:
+        for b in entry.get("buttons", []):
+            if b.get("id") == "try_again":
+                try_again_label = safe_format(b.get("label", "🔄 Try Again"), **kwargs)
+                try_again_enabled = b.get("enabled", True)
+                break
+    if try_again_enabled:
+        buttons.append([InlineKeyboardButton(try_again_label, callback_data="check_join_status")])
+    return InlineKeyboardMarkup(buttons)
+
+
+def has_active_token_only(user_id: int) -> bool:
+    """Checks if user already has an active (non-banked) token or VIP without auto-activating."""
+    if is_premium_user(user_id):
+        return True
+    now = datetime.now(timezone.utc)
+    doc = tokens_collection.find_one({'user_id': user_id})
+    if not doc or 'tokens' not in doc:
+        return False
+    for token in doc['tokens']:
+        if token.get('is_activated', True) and token.get('expires_at') and token['expires_at'] > now:
+            return True
+    return False
+
+
+def get_user_total_scrolls(user_id: int) -> int:
+    user = users_collection.find_one({'user_id': user_id})
+    if not user:
+        return 0
+    now = datetime.now(timezone.utc)
+    perm = user.get('permanent_scrolls', 0)
+    temp = sum(
+        s.get('amount', 0) for s in user.get('temp_scrolls', [])
+        if s.get('amount', 0) > 0 and (s.get('expires_at') is None or s['expires_at'] > now)
+    )
+    return perm + temp
+
+
+def consume_n_scrolls(user_id: int, cost: int) -> bool:
+    """Atomically checks & consumes `cost` scrolls (permanent/temp). Returns True if paid."""
+    if cost <= 0 or is_premium_user(user_id):
+        return True
+    if get_user_total_scrolls(user_id) < cost:
+        return False
+    for _ in range(cost):
+        user = users_collection.find_one({'user_id': user_id})
+        if not user:
+            return False
+        now = datetime.now(timezone.utc)
+        temp_scrolls = user.get('temp_scrolls', [])
+        valid_indices = [
+            i for i, s in enumerate(temp_scrolls)
+            if (s.get('expires_at') is None or s['expires_at'] > now) and s.get('amount', 0) > 0
+        ]
+        if valid_indices:
+            valid_indices.sort(key=lambda i: temp_scrolls[i].get('expires_at') or datetime.max.replace(tzinfo=timezone.utc))
+            idx = valid_indices[0]
+            users_collection.update_one({'user_id': user_id}, {'$inc': {f'temp_scrolls.{idx}.amount': -1}})
+        elif user.get('permanent_scrolls', 0) > 0:
+            users_collection.update_one({'user_id': user_id}, {'$inc': {'permanent_scrolls': -1}})
+        else:
+            return False
+    return True
+
+
+async def dispatch_gate_blocked_action(
+    client: Client,
+    chat_id: int,
+    user_id: int,
+    policy: dict,
+    callback_query: CallbackQuery = None,
+    message_obj: Message = None,
+    pending_deep_link: str = None,
+    extra_ctx: dict = None,
+):
+    """Executes the configured blocked screen ('Message Position') for a gate policy."""
+    if pending_deep_link:
+        users_collection.update_one({'user_id': user_id}, {'$set': {'pending_command': pending_deep_link}})
+
+    alert_text = policy.get("alert_text") or "🔒 Access Required!"
+    if callback_query:
+        try:
+            await callback_query.answer(alert_text[:200], show_alert=True)
+        except Exception:
+            pass
+        # Close the blocked navigation/video menu so only the unlock screen remains active
+        if callback_query.message:
+            try:
+                await callback_query.message.delete()
+            except Exception:
+                pass
+            clear_active_video_message(user_id)
+
+    action = policy.get("action", "shortener_unlock")
+    ctx = dict(extra_ctx or {})
+    ctx["user_id"] = user_id
+
+    if action == "vip_upsell":
+        text, kb = await get_message("vip_upsell_message", **ctx)
+        await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=kb)
+    elif action == "category_locked_vip":
+        text, kb = await get_message("category_locked_vip", **ctx)
+        await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=kb)
+    elif action == "human_verification":
+        ssrb_bot = get_cfg_str("VERIFICATION_BOT_USERNAME", "savefilesharebot").lstrip("@")
+        ssrb_link = f"https://t.me/{ssrb_bot}?start=verify_for_atdb_{user_id}"
+        text, kb = await get_message("token_earning_shortener_off", ssrb_link=ssrb_link, **ctx)
+        await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=kb)
+    elif action == "upload_earn":
+        text, kb = await get_message("upload_instructions", **ctx)
+        await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=kb)
+    elif action == "custom_message":
+        custom_key = policy.get("custom_msg_key") or "vip_upsell_message"
+        if custom_key in ("access_limit_reached", "token_earning_pending", "token_earning_info", "token_earning_shortener_off", "token_bypass_detected"):
+            ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
+            shortener_logs_collection.insert_one({'ad_code': ad_code, 'user_id': user_id, 'created_at': datetime.now(timezone.utc)})
+            long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{ad_code}"
+            shortener_off = get_cfg_bool("SHORTENER_DISABLED", False)
+            ad_url = await get_shortener_config_and_shorten_url(long_url) if not shortener_off else ""
+            ctx["ad_url"] = ad_url
+            ctx["new_ad_url"] = ad_url
+        text, kb = await get_message(custom_key, **ctx)
+        await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=kb)
+    else:  # shortener_unlock (default)
+        if message_obj is not None:
+            await send_token_earning_options(client, message_obj, is_pending_content=bool(pending_deep_link))
+        else:
+            await send_access_limit_reached_message(client, chat_id, is_pending_content=bool(pending_deep_link))
+
+
+async def check_gate_requirement(
+    gate_key: str,
+    client: Client,
+    user_id: int,
+    chat_id: int,
+    callback_query: CallbackQuery = None,
+    message_obj: Message = None,
+    free_limit: int = None,
+    current_video_uuid: str = None,
+    pending_deep_link: str = None,
+    extra_ctx: dict = None,
+) -> bool:
+    """
+    Evaluates a Feature Gate policy. Returns True if user passes; otherwise runs the
+    configured blocked action ('Message Position') and returns False.
+    """
+    policy = get_gate_policy(gate_key)
+    req = policy.get("requirement", "free")
+
+    passed = False
+    if req == "free":
+        passed = True
+    elif req == "vip_only":
+        passed = is_premium_user(user_id)
+    elif req == "any_token_or_vip":
+        passed = user_can_access_video(user_id)
+    elif req == "active_token_only":
+        passed = has_active_token_only(user_id)
+    elif req == "free_quota":
+        passed = has_free_video_access(user_id, limit=free_limit, current_video_uuid=current_video_uuid)
+    elif req == "scroll_cost_n":
+        cost = max(1, int(policy.get("scroll_cost", 1)))
+        passed = is_premium_user(user_id) or (get_user_total_scrolls(user_id) >= cost)
+
+    if passed:
+        return True
+
+    await dispatch_gate_blocked_action(
+        client, chat_id, user_id, policy,
+        callback_query=callback_query,
+        message_obj=message_obj,
+        pending_deep_link=pending_deep_link,
+        extra_ctx=extra_ctx,
+    )
+    return False
+
+
+def has_weekly_free_quota(user_id: int, field: str, limit: int) -> bool:
+    """Checks if a free user still has weekly quota remaining for `field` (resets every 7 days)."""
+    if limit <= 0:
+        return False
+    user = users_collection.find_one({'user_id': user_id}, {field: 1})
+    if not user:
+        return False
+    now = datetime.now(timezone.utc)
+    usage = user.get(field)
+    reset_at = usage.get('reset_at') if isinstance(usage, dict) else None
+    if reset_at and reset_at.tzinfo is None:
+        reset_at = reset_at.replace(tzinfo=timezone.utc)
+    if not usage or not reset_at or now > reset_at:
+        users_collection.update_one(
+            {'user_id': user_id},
+            {'$set': {f'{field}.count': 0, f'{field}.reset_at': now + timedelta(days=7)}}
+        )
+        return True
+    return usage.get('count', 0) < limit
+
+
+def consume_weekly_free_quota(user_id: int, field: str):
+    """Increments a user's weekly usage counter for `field`, initializing reset_at if missing."""
+    now = datetime.now(timezone.utc)
+    user = users_collection.find_one({'user_id': user_id}, {field: 1})
+    usage = user.get(field) if user else None
+    reset_at = usage.get('reset_at') if isinstance(usage, dict) else None
+    if reset_at and reset_at.tzinfo is None:
+        reset_at = reset_at.replace(tzinfo=timezone.utc)
+    if not usage or not reset_at or now > reset_at:
+        users_collection.update_one(
+            {'user_id': user_id},
+            {'$set': {f'{field}.count': 1, f'{field}.reset_at': now + timedelta(days=7)}}
+        )
+    else:
+        users_collection.update_one({'user_id': user_id}, {'$inc': {f'{field}.count': 1}})
+
+
+def record_gate_consumption(gate_key: str, user_id: int):
+    """Consumes quota or N scrolls after a gated action succeeds, preventing double deduction."""
+    policy = get_gate_policy(gate_key)
+    req = policy.get("requirement", "free")
+    if req == "scroll_cost_n":
+        cost = max(1, int(policy.get("scroll_cost", 1)))
+        consume_n_scrolls(user_id, cost)
+    elif req == "free_quota":
+        mark_free_video_used(user_id)
 
 def is_admin(user_id: int) -> bool:
     """Checks if the given user ID belongs to an administrator."""
@@ -396,16 +1969,26 @@ def create_tracked_task(coro):
     return task
 
 # --- Force Subscribe Check ---
+MEMBERSHIP_CACHE_TTL_SECONDS = 45
+_membership_cache = {}  # user_id -> monotonic expiry timestamp (caches True only)
+
+
 async def check_membership(client: Client, user_id: int) -> bool:
     """
     Checks if the user is a member of ALL force subscribe channels.
     Returns True if a member of all (or admin), False otherwise.
+    Caches positive membership briefly to avoid redundant Telegram API calls.
     """
     if is_admin(user_id):
         return True
 
     if not FORCE_SUB_CHANNELS:
         logger.info("No force subscribe channels configured. Skipping membership check.")
+        return True
+
+    now_mono = time.monotonic()
+    cached_until = _membership_cache.get(user_id)
+    if cached_until and now_mono < cached_until:
         return True
 
     async def check_channel(channel_id):
@@ -423,13 +2006,98 @@ async def check_membership(client: Client, user_id: int) -> bool:
 
     is_member_of_all = all(results)
     if is_member_of_all:
+        if len(_membership_cache) > 5000:
+            _membership_cache.clear()
+        _membership_cache[user_id] = now_mono + MEMBERSHIP_CACHE_TTL_SECONDS
         logger.info(f"User {user_id} is a member of all force sub channels.")
     else:
+        _membership_cache.pop(user_id, None)
         logger.info(f"User {user_id} is NOT a member of all force sub channels. Results: {results}")
 
     return is_member_of_all
 
-async def send_force_subscribe_message(client: Client, chat_id: int, custom_text: str = None):
+
+async def _ensure_membership_and_rate(
+    client: Client,
+    user_id: int,
+    chat_id: int,
+    callback_query: CallbackQuery = None,
+    message: Message = None,
+    rate_msg: str = "⚠️ Browse too quickly. Wait 1 min. ⏳",
+    fsub_alert: str = None,
+    check_rate: bool = True,
+    notify_premium: bool = True,
+) -> bool:
+    """Shared handler guard: checks force-sub membership, optional premium expiry notify, and rate limit."""
+    if not await check_membership(client, user_id):
+        if callback_query and fsub_alert:
+            await callback_query.answer(fsub_alert, show_alert=True)
+        await send_force_subscribe_message(client, user_id)
+        return False
+
+    if notify_premium:
+        create_tracked_task(check_premium_status_and_notify(client, user_id))
+
+    if check_rate and await is_rate_limited(user_id):
+        if callback_query:
+            await callback_query.answer(rate_msg, show_alert=True)
+        elif message:
+            await message.reply_text(rate_msg)
+        logger.warning(f"User {user_id} hit rate limit.")
+        return False
+
+    return True
+
+
+async def _check_active_menu_state(
+    client: Client,
+    user_id: int,
+    callback_query: CallbackQuery,
+    check_outdated: bool = True,
+    delete_on_outdated: bool = True,
+) -> bool:
+    """Shared handler guard: rejects expired or outdated inline video menus."""
+    chat_id = callback_query.message.chat.id
+    msg_id = callback_query.message.id
+    current_active = active_video_message.get(user_id)
+    if not current_active:
+        return True
+
+    if (
+        current_active.get('message_id') == msg_id
+        and datetime.now(timezone.utc) - current_active.get('timestamp', datetime.min.replace(tzinfo=timezone.utc))
+        > timedelta(minutes=get_cfg_int("MENU_EXPIRY_MINUTES", 10))
+    ):
+        logger.warning(f"User {user_id} clicked expired menu (msg {msg_id}).")
+        await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
+        try:
+            await client.delete_messages(chat_id, msg_id)
+        except MessageIdInvalid:
+            pass
+        except Exception as e:
+            logger.warning(f"Failed to delete expired menu message for user {user_id}: {e}")
+        clear_active_video_message(user_id)
+        await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
+        return False
+
+    if check_outdated and current_active.get('message_id') != msg_id:
+        logger.warning(
+            f"User {user_id} clicked old menu button. Callback Message ID: {msg_id}, Active Menu ID: {current_active.get('message_id')}"
+        )
+        await callback_query.answer("This menu is outdated. Please use the latest one. 🔄", show_alert=True)
+        if delete_on_outdated:
+            try:
+                await client.delete_messages(chat_id, msg_id)
+            except MessageIdInvalid:
+                pass
+            except Exception as e:
+                logger.warning(f"Failed to delete outdated menu message for user {user_id}: {e}")
+        return False
+
+    return True
+
+
+async def send_force_subscribe_message(client: Client, chat_id: int, custom_text: str = None, custom_buttons: InlineKeyboardMarkup = None):
     """Sends a message prompting the user to join the force subscribe channels."""
     logger.info(f"Sending force subscribe message to user {chat_id}.")
 
@@ -437,20 +2105,12 @@ async def send_force_subscribe_message(client: Client, chat_id: int, custom_text
         await client.send_message(chat_id, "⚠️ No force subscribe channels are configured. Please contact an admin.")
         return
 
-    buttons = []
-    for channel_info in FORCE_SUB_CHANNELS:
-        buttons.append([InlineKeyboardButton(f"📢 Join {channel_info.get('name', 'Updates Channel')}", url=channel_info.get('link', 'https://t.me/telegram'))])
-    buttons.append([InlineKeyboardButton("🔄 Try Again", callback_data="check_join_status")])
-
-    reply_markup = InlineKeyboardMarkup(buttons)
-
-    text_to_send = custom_text
-    if not text_to_send:
-        text_to_send = (
-            "⚠️ <b>Access Requirement</b> ⚠️\n\n"
-            "To enjoy our exclusive collection, you need to join our updates channels first.\n\n"
-            "Please join the channels listed below, then tap the <b>🔄 Try Again</b> button to unlock full access! 🚀"
-        )
+    entry = get_msg_entry("force_subscribe")
+    reply_markup = custom_buttons or build_force_subscribe_buttons(entry)
+    if custom_text:
+        text_to_send = custom_text
+    else:
+        text_to_send, _ = await get_message("force_subscribe")
 
     await client.send_message(
         chat_id,
@@ -472,11 +2132,13 @@ def b64_to_str(b64: str) -> str:
         return ""
 
 def get_fake_like_ratio(video_uuid: str) -> int:
-    """Generates a deterministic base like ratio between 45% and 95% based on the video UUID."""
+    """Generates a deterministic base like ratio between FAKE_LIKE_MIN and FAKE_LIKE_MAX based on the video UUID."""
     import random
+    min_r = get_cfg_int("FAKE_LIKE_MIN", 45)
+    max_r = max(min_r, get_cfg_int("FAKE_LIKE_MAX", 95))
     state = random.getstate()
     random.seed(video_uuid)
-    ratio = random.randint(45, 95)
+    ratio = random.randint(min_r, max_r)
     random.setstate(state)
     return ratio
 
@@ -501,9 +2163,11 @@ def get_user_adjusted_fake_ratio(user_id: int, video_uuid: str) -> int:
     return base_ratio
 
 def strip_hashtags(text: str) -> str:
-    """Removes hashtag symbols from text (e.g. #sfwtwt becomes sfwtwt)."""
+    """Removes hashtag symbols from text when STRIP_HASHTAGS is enabled."""
     if not text:
         return ""
+    if not get_cfg_bool("STRIP_HASHTAGS", True):
+        return text
     return text.replace('#', '')
 
 def get_forward_info_string(message: Message) -> str or None:
@@ -595,12 +2259,14 @@ async def get_shortener_config_and_shorten_url(long_url: str) -> str:
         return long_url
 
 # --- Token and Premium Management ---
-def add_token(user_id: int, duration_seconds: int = config.TOKEN_EXPIRY, is_admin_granted: bool = False, is_activated: bool = False):
+def add_token(user_id: int, duration_seconds: int = None, is_admin_granted: bool = False, is_activated: bool = False):
     """
     Adds a new token for a user with a specified duration.
     Admin-granted tokens (Premium) are activated immediately.
     Others are banked until manually activated by the user.
     """
+    if duration_seconds is None:
+        duration_seconds = get_cfg_int("TOKEN_EXPIRY")
     now = datetime.now(timezone.utc)
     # Admin granted tokens or explicitly activated tokens activate immediately.
     should_activate = is_admin_granted or is_activated
@@ -627,43 +2293,34 @@ def add_token(user_id: int, duration_seconds: int = config.TOKEN_EXPIRY, is_admi
         logger.error(f"Error adding token for user {user_id}: {e}", exc_info=True)
         return None
 
-def is_premium_user(user_id: int) -> bool:
-    """Checks if a user is a premium user (has an active admin-granted token)."""
+def _evaluate_user_tokens(user_id: int, auto_activate: bool = False) -> tuple[bool, bool]:
+    """Single-query token evaluator returning (has_any_active_token, is_premium)."""
     now = datetime.now(timezone.utc)
-    doc = tokens_collection.find_one({'user_id': user_id})
+    doc = tokens_collection.find_one({'user_id': user_id}, {'tokens': 1})
     if not doc or 'tokens' not in doc:
-        return False
+        return False, False
 
+    has_active = False
+    is_prem = False
     for token in doc['tokens']:
-        # Consider both is_activated field and legacy tokens (where field might be missing)
-        if token.get('is_activated', True) and token.get('is_admin_granted', False) and token.get('expires_at') and token['expires_at'] > now:
-            return True
-    return False
-
-def user_has_token(user_id: int) -> bool:
-    """Checks if a user has any valid tokens (admin-granted or not) for general access."""
-    now = datetime.now(timezone.utc)
-    doc = tokens_collection.find_one({'user_id': user_id})
-    if not doc or 'tokens' not in doc:
-        return False
-
-    for token in doc['tokens']:
-        # Consider both is_activated field and legacy tokens (where field might be missing)
         if token.get('is_activated', True) and token.get('expires_at') and token['expires_at'] > now:
-            return True
+            has_active = True
+            if token.get('is_admin_granted', False):
+                is_prem = True
+                break
+    if has_active:
+        return True, is_prem
 
-    # No active token found! Check if they have any banked tokens to automatically activate
+    if not auto_activate:
+        return False, False
+
     banked_tokens = [t for t in doc['tokens'] if not t.get('is_activated', False)]
     if banked_tokens:
-        # Sort by creation date to activate the oldest one first
         banked_tokens.sort(key=lambda x: x.get('created_at', datetime.min.replace(tzinfo=timezone.utc)))
         target_token = banked_tokens[0]
-
-        duration = target_token.get('duration_seconds', config.TOKEN_EXPIRY)
+        duration = target_token.get('duration_seconds', get_cfg_int("TOKEN_EXPIRY"))
         expires_at = now + timedelta(seconds=duration)
-
         try:
-            # Atomically update the specific token in the array
             result = tokens_collection.update_one(
                 {'user_id': user_id, 'tokens.token_id': target_token['token_id']},
                 {'$set': {
@@ -674,11 +2331,21 @@ def user_has_token(user_id: int) -> bool:
             )
             if result.modified_count > 0:
                 logger.info(f"Automatically activated banked token {target_token['token_id']} for user {user_id}.")
-                return True
+                return True, bool(target_token.get('is_admin_granted', False))
         except Exception as e:
             logger.error(f"Error automatically activating banked token for user {user_id}: {e}", exc_info=True)
 
-    return False
+    return False, False
+
+
+def is_premium_user(user_id: int) -> bool:
+    """Checks if a user is a premium user (has an active admin-granted token)."""
+    return _evaluate_user_tokens(user_id, auto_activate=False)[1]
+
+
+def user_has_token(user_id: int) -> bool:
+    """Checks if a user has any valid tokens (admin-granted or not) for general access."""
+    return _evaluate_user_tokens(user_id, auto_activate=True)[0]
 
 def get_banked_tokens_count(user_id: int) -> int:
     """Returns the number of unactivated tokens a user has."""
@@ -702,7 +2369,7 @@ async def activate_bank_token(user_id: int) -> tuple[bool, str]:
     target_token = banked_tokens[0]
 
     now = datetime.now(timezone.utc)
-    duration = target_token.get('duration_seconds', config.TOKEN_EXPIRY)
+    duration = target_token.get('duration_seconds', get_cfg_int("TOKEN_EXPIRY"))
     expires_at = now + timedelta(seconds=duration)
 
     try:
@@ -727,11 +2394,11 @@ async def activate_bank_token(user_id: int) -> tuple[bool, str]:
 
 def user_can_access_video(user_id: int) -> bool:
     """Checks if a user can access video content (is premium or has a token)."""
-    return is_premium_user(user_id) or user_has_token(user_id)
+    return _evaluate_user_tokens(user_id, auto_activate=True)[0]
 
 def has_free_video_access(user_id: int, limit: int = None, current_video_uuid: str = None) -> bool:
     """Checks if a user has daily free video access remaining, including temporary and permanent scrolls."""
-    if is_premium_user(user_id) or user_has_token(user_id):
+    if user_can_access_video(user_id):
         return True
 
     # Allow interacting with the current video even if limit reached (Liking/Sharing the last allowed preview)
@@ -739,7 +2406,7 @@ def has_free_video_access(user_id: int, limit: int = None, current_video_uuid: s
     if current_video_uuid and active_menu and active_menu.get('video_uuid') == current_video_uuid:
         return True
 
-    user = users_collection.find_one({'user_id': user_id})
+    user = users_collection.find_one({'user_id': user_id}, {'permanent_scrolls': 1, 'temp_scrolls': 1, 'free_video_usage': 1})
     if not user:
         return False
 
@@ -754,29 +2421,44 @@ def has_free_video_access(user_id: int, limit: int = None, current_video_uuid: s
     if valid_temp_scrolls:
         return True
 
-    effective_limit = config.DAILY_FREE_VIDEOS if (limit is None or limit < config.DAILY_FREE_VIDEOS) else limit
+    daily_free = get_cfg_int("DAILY_FREE_VIDEOS")
+    if limit is None:
+        effective_limit = daily_free
+    elif limit == 0:
+        effective_limit = 0
+    else:
+        effective_limit = max(limit, daily_free)
 
     usage = user.get('free_video_usage')
     now = datetime.now(timezone.utc)
-    if not usage or now > usage.get('reset_at', datetime.min.replace(tzinfo=timezone.utc)):
-        # Reset usage
-        users_collection.update_one(
-            {'user_id': user_id},
+    reset_at = usage.get('reset_at') if usage else None
+    if reset_at and reset_at.tzinfo is None:
+        reset_at = reset_at.replace(tzinfo=timezone.utc)
+
+    if not usage or not reset_at or now > reset_at:
+        # Atomically reset usage if expired or missing
+        new_reset = now + timedelta(hours=get_cfg_int("FREE_VIDEO_RESET_HOURS", 24))
+        res = users_collection.update_one(
+            {'user_id': user_id, '$or': [
+                {'free_video_usage': {'$exists': False}},
+                {'free_video_usage.reset_at': {'$lt': now}}
+            ]},
             {'$set': {
                 'free_video_usage.count': 0,
-                'free_video_usage.reset_at': now + timedelta(hours=config.FREE_VIDEO_RESET_HOURS)
+                'free_video_usage.reset_at': new_reset
             }}
         )
-        return True
+        if res.modified_count > 0 or not usage:
+            return True
 
     return usage.get('count', 0) < effective_limit
 
 def mark_free_video_used(user_id: int):
     """Consumes a scroll (permanent or temporary) or increments daily free usage."""
-    if is_premium_user(user_id) or user_has_token(user_id):
+    if user_can_access_video(user_id):
         return
 
-    user = users_collection.find_one({'user_id': user_id})
+    user = users_collection.find_one({'user_id': user_id}, {'permanent_scrolls': 1, 'temp_scrolls': 1})
     if not user:
         return
 
@@ -811,32 +2493,31 @@ def mark_free_video_used(user_id: int):
     )
 
 # --- Access Limit Management ---
-async def send_access_limit_reached_message(client: Client, chat_id: int):
+async def send_access_limit_reached_message(client: Client, chat_id: int, is_pending_content: bool = False):
     """Sends a message informing the user they need a token to access content."""
     user_id = chat_id
     ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
     shortener_logs_collection.insert_one({'ad_code': ad_code, 'user_id': user_id, 'created_at': datetime.now(timezone.utc)})
-    long_url = f"https://t.me/{config.BOT_USERNAME[1:]}?start=token_{ad_code}"
-    ad_url = await get_shortener_config_and_shorten_url(long_url) if not SHORTENER_DISABLED else ""
+    long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{ad_code}"
+    shortener_off = get_cfg_bool("SHORTENER_DISABLED", False)
+    ad_url = await get_shortener_config_and_shorten_url(long_url) if not shortener_off else ""
 
-    if SHORTENER_DISABLED:
-        text = (
-            "✨ <b>Almost there! Just one quick step...</b>\n\n"
-            "Please verify you're human to instantly unlock the next video and keep watching! ❤️"
-        )
+    if shortener_off:
+        msg_key = "token_earning_shortener_off"
+    elif is_pending_content:
+        msg_key = "token_earning_pending"
     else:
-        text = (
-            "💡 Information \n\n"
-            " Here's how to get your token! 🚀 \n\n"
-            " Hey 💕 unlimited money hack, \n\n"
-            " Your Ads token is expired. Please refresh your token by clicking the button below and try again. 👇 \n\n"
-            " Token Timeout: 24 hours ⏰ \n\n"
-            " What is a token? \n\n"
-            " This is an ads token. If you pass 1 ad, you can use the bot for 24 hours after passing the ad. It's that simple! ✨ \n\n"
-            " ‼️ APPLE/IPHONE USERS: Copy the token link and open it in a Chrome browser for best experience. 🍎"
-        )
-    reply_markup = generate_token_earning_keyboard(ad_url, user_id=user_id, remove_tutorial=True)
-    await client.send_message(chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
+        msg_key = "access_limit_reached"
+
+    text, buttons = await get_message(
+        msg_key,
+        token_access_hours=int(get_cfg_float("TOKEN_ACCESS_HOURS")),
+        user_id=user_id,
+        ad_url=ad_url,
+    )
+    if not buttons:
+        buttons = generate_token_earning_keyboard(ad_url, is_pending_content=is_pending_content, user_id=user_id, remove_tutorial=True)
+    await _send_tracked_unlock_message(client, chat_id, user_id, text, reply_markup=buttons)
 
 # --- Premium Status Check and Notification ---
 async def check_premium_status_and_notify(client: Client, user_id: int):
@@ -868,57 +2549,42 @@ async def check_premium_status_and_notify(client: Client, user_id: int):
         logger.info(f"Updated last_premium_check_status for user {user_id} to {current_premium_status}.")
 
 # --- Referral System ---
+def _apply_referral_reward(new_user_id: int, referrer_id: int, via_label: str = "") -> int | None:
+    if referrer_id == new_user_id:
+        return None
+    if not users_collection.find_one({'user_id': referrer_id}, {'_id': 1}):
+        return None
+    add_token(referrer_id, get_cfg_int("REFERRAL_BONUS") * get_cfg_int("TOKEN_EXPIRY"), is_admin_granted=False)
+    users_collection.update_one({'user_id': referrer_id}, {'$inc': {'referral_count': 1}}, upsert=True)
+    users_collection.update_one({'user_id': new_user_id}, {'$set': {'referred_by': referrer_id}}, upsert=True)
+    suffix = f" {via_label}" if via_label else ""
+    logger.info(f"User {new_user_id} successfully referred by {referrer_id}{suffix}.")
+    return referrer_id
+
+
 def handle_referral(new_user_id: int, ref_code: str) -> int | None:
     """Handles a new user joining via a referral link, rewarding the referrer."""
     if ref_code.startswith('ref_'):
         try:
-            referrer_id = int(ref_code[4:])
+            return _apply_referral_reward(new_user_id, int(ref_code[4:]))
         except ValueError:
             logger.warning(f"Invalid referrer ID format in ref_code: {ref_code}")
             return None
-
-        if referrer_id != new_user_id:
-            ref_user = users_collection.find_one({'user_id': referrer_id})
-            if ref_user:
-                add_token(referrer_id, config.REFERRAL_BONUS * config.TOKEN_EXPIRY, is_admin_granted=False)
-                users_collection.update_one({'user_id': referrer_id}, {'$inc': {'referral_count': 1}}, upsert=True)
-                users_collection.update_one({'user_id': new_user_id}, {'$set': {'referred_by': referrer_id}}, upsert=True)
-                logger.info(f"User {new_user_id} successfully referred by {referrer_id}.")
-                return referrer_id
     elif ref_code.startswith('video_'):
         try:
-            # ref_code format: video_UUID_REFERRERID
             parts = ref_code.rsplit('_', 1)
             if len(parts) == 2:
                 referrer_id_str = parts[1]
                 if referrer_id_str.isdigit() or (referrer_id_str.startswith('-') and referrer_id_str[1:].isdigit()):
-                    referrer_id = int(referrer_id_str)
-                else:
-                    return None
-
-                if referrer_id != new_user_id:
-                    ref_user = users_collection.find_one({'user_id': referrer_id})
-                    if ref_user:
-                        add_token(referrer_id, config.REFERRAL_BONUS * config.TOKEN_EXPIRY, is_admin_granted=False)
-                        users_collection.update_one({'user_id': referrer_id}, {'$inc': {'referral_count': 1}}, upsert=True)
-                        users_collection.update_one({'user_id': new_user_id}, {'$set': {'referred_by': referrer_id}}, upsert=True)
-                        logger.info(f"User {new_user_id} successfully referred by {referrer_id} via video share.")
-                        return referrer_id
-        except ValueError:
+                    return _apply_referral_reward(new_user_id, int(referrer_id_str), via_label="via video share")
+        except (ValueError, IndexError):
             logger.warning(f"Invalid referrer ID format in video share ref_code: {ref_code}")
-        except IndexError:
-            logger.warning(f"Invalid video share ref_code format: {ref_code}")
-
     return None
 
 async def check_and_grant_referral_milestones(client: Client, referrer_id: int):
     """
     Checks if the referrer has reached a milestone and grants premium rewards.
-    Milestones:
-    - 5 referrals -> 1 Day Premium (+86400 seconds, is_admin_granted=True)
-    - 10 referrals -> 3 Days Premium (+259200 seconds, is_admin_granted=True)
-    - 20 referrals -> 7 Days Premium (+604800 seconds, is_admin_granted=True)
-    - 50 referrals -> 30 Days Premium (+2592000 seconds, is_admin_granted=True)
+    Milestones are now configurable via /setconfig.
     """
     try:
         user_doc = users_collection.find_one({'user_id': referrer_id})
@@ -928,16 +2594,15 @@ async def check_and_grant_referral_milestones(client: Client, referrer_id: int):
         referral_count = user_doc.get('referral_count', 0)
         claimed_milestones = user_doc.get('claimed_referral_milestones', [])
 
-        milestones = [
-            (5, 1, 86400, "Tier 1"),
-            (10, 3, 259200, "Tier 2"),
-            (20, 7, 604800, "Tier 3"),
-            (50, 30, 2592000, "Tier 4")
-        ]
+        milestones = get_referral_milestones()
 
-        for req_count, days_reward, duration_seconds, tier_name in milestones:
+        for req_count_str, data in milestones.items():
+            if not data.get("enabled", True):
+                continue
+            req_count = int(req_count_str)
             if referral_count >= req_count and req_count not in claimed_milestones:
                 # Grant the token
+                duration_seconds = data.get("days", 0) * 86400
                 add_token_info = add_token(referrer_id, duration_seconds=duration_seconds, is_admin_granted=True)
                 if add_token_info:
                     # Update claimed list
@@ -948,14 +2613,15 @@ async def check_and_grant_referral_milestones(client: Client, referrer_id: int):
                             '$set': {'last_premium_check_status': True}
                         }
                     )
-                    logger.info(f"Referrer {referrer_id} reached {req_count} referrals and won {days_reward} days premium!")
+                    logger.info(f"Referrer {referrer_id} reached {req_count} referrals and won {data.get('days', 0)} days premium!")
                     try:
-                        await client.send_message(
-                            referrer_id,
-                            f"🏆 <b>Referral Milestone Reached!</b> ({tier_name}) 🎉\n\n"
-                            f"Outstanding job! You have reached <b>{req_count} successful referrals</b>.\n\n"
-                            f"🎁 As a reward, you have been granted <b>{days_reward} Days of unlimited Red Token Access</b> for free! Enjoy your ad-free, download-ready experience! 🔴"
+                        ms_text, ms_kb = await get_message(
+                            "referral_milestone_notify",
+                            tier_label=data.get('label', f'Tier {req_count}'),
+                            req_count=req_count,
+                            days=data.get('days', 0),
                         )
+                        await client.send_message(referrer_id, ms_text, reply_markup=ms_kb)
                     except Exception as notify_e:
                         logger.warning(f"Could not notify referrer {referrer_id} about milestone reward: {notify_e}")
     except Exception as e:
@@ -1210,81 +2876,54 @@ def get_previous_video_chronological(current_uuid: str, category: str) -> dict |
             sort=[('sequence_number', DESCENDING)]
         )
 
+def _get_saved_videos_in_category(user_id: int, category: str) -> list[dict]:
+    """Batch-fetches a user's valid saved videos in a category sorted by bookmarking time."""
+    user_doc = users_collection.find_one({'user_id': user_id}, {'bookmarked_videos': 1})
+    if not user_doc or not user_doc.get('bookmarked_videos'):
+        return []
+
+    bookmarks = user_doc['bookmarked_videos']
+    uuids = [b['uuid'] for b in bookmarks if b.get('uuid')]
+    if not uuids:
+        return []
+
+    video_map = {
+        v['uuid']: v
+        for v in media_collection.find({'uuid': {'$in': uuids}, 'category': category, 'banned': {'$ne': True}})
+    }
+    filtered = [b for b in bookmarks if b.get('uuid') in video_map]
+    filtered.sort(key=lambda x: x.get('bookmarked_at', datetime.min.replace(tzinfo=timezone.utc)))
+    return [video_map[b['uuid']] for b in filtered]
+
+
 def get_next_saved_video_chronological(user_id: int, current_uuid: str, category: str) -> dict | None:
     """
     Retrieves the next saved video for a user in a specific category,
     based on their bookmarking order. Loops to the first if at the end.
     """
-    user_doc = users_collection.find_one({'user_id': user_id})
-    if not user_doc or not user_doc.get('bookmarked_videos'):
+    videos = _get_saved_videos_in_category(user_id, category)
+    if not videos:
         return None
-
-    bookmarked_videos = user_doc['bookmarked_videos']
-
-    # Filter for the specific category and validity, then sort by bookmarked_at
-    filtered_saved_videos = []
-    for bookmark in bookmarked_videos:
-        video_data = get_video_by_uuid(bookmark['uuid'])
-        if video_data and video_data.get('category') == category:
-            filtered_saved_videos.append(bookmark)
-
-    filtered_saved_videos.sort(key=lambda x: x.get('bookmarked_at', datetime.min.replace(tzinfo=timezone.utc)))
-
-    if not filtered_saved_videos:
-        return None
-
-    current_video_index = -1
-    for i, entry in enumerate(filtered_saved_videos):
-        if entry['uuid'] == current_uuid:
-            current_video_index = i
-            break
-
-    if current_video_index == -1: # Current video not found in the filtered list, return first
+    current_video_index = next((i for i, v in enumerate(videos) if v['uuid'] == current_uuid), -1)
+    if current_video_index == -1:
         logger.warning(f"Current saved video {current_uuid} not found in filtered list for user {user_id}. Returning first saved video in category {category}.")
-        return get_video_by_uuid(filtered_saved_videos[0]['uuid'])
+        return videos[0]
+    return videos[(current_video_index + 1) % len(videos)]
 
-    next_index = (current_video_index + 1) % len(filtered_saved_videos)
-    next_video_uuid = filtered_saved_videos[next_index]['uuid']
-
-    return get_video_by_uuid(next_video_uuid)
 
 def get_previous_saved_video_chronological(user_id: int, current_uuid: str, category: str) -> dict | None:
     """
     Retrieves the previous saved video for a user in a specific category,
     based on their bookmarking order. Loops to the last if at the beginning.
     """
-    user_doc = users_collection.find_one({'user_id': user_id})
-    if not user_doc or not user_doc.get('bookmarked_videos'):
+    videos = _get_saved_videos_in_category(user_id, category)
+    if not videos:
         return None
-
-    bookmarked_videos = user_doc['bookmarked_videos']
-
-    # Filter for the specific category and validity, then sort by bookmarked_at
-    filtered_saved_videos = []
-    for bookmark in bookmarked_videos:
-        video_data = get_video_by_uuid(bookmark['uuid'])
-        if video_data and video_data.get('category') == category:
-            filtered_saved_videos.append(bookmark)
-
-    filtered_saved_videos.sort(key=lambda x: x.get('bookmarked_at', datetime.min.replace(tzinfo=timezone.utc)))
-
-    if not filtered_saved_videos:
-        return None
-
-    current_video_index = -1
-    for i, entry in enumerate(filtered_saved_videos):
-        if entry['uuid'] == current_uuid:
-            current_video_index = i
-            break
-
-    if current_video_index == -1: # Current video not found in the filtered list, return last
+    current_video_index = next((i for i, v in enumerate(videos) if v['uuid'] == current_uuid), -1)
+    if current_video_index == -1:
         logger.warning(f"Current saved video {current_uuid} not found in filtered list for user {user_id}. Returning last saved video in category {category}.")
-        return get_video_by_uuid(filtered_saved_videos[-1]['uuid'])
-
-    prev_index = (current_video_index - 1 + len(filtered_saved_videos)) % len(filtered_saved_videos)
-    prev_video_uuid = filtered_saved_videos[prev_index]['uuid']
-
-    return get_video_by_uuid(prev_video_uuid)
+        return videos[-1]
+    return videos[(current_video_index - 1 + len(videos)) % len(videos)]
 
 
 def get_random_video() -> dict | None:
@@ -1339,6 +2978,22 @@ def save_history(user_id: int, video_uuid: str, category: str):
 
 # --- Message Tracking and Immediate Deletion ---
 active_video_message = {}
+_user_unlock_message = {}       # user_id -> last unlock/ad prompt message_id
+_user_autodelete_notice = {}    # chat_id -> {'message_id': int, 'count': int}
+
+
+async def _send_tracked_unlock_message(client: Client, chat_id: int, user_id: int, text: str, reply_markup=None):
+    """Deletes any previous unlock/ad message for this user before sending the new one."""
+    prev_id = _user_unlock_message.pop(user_id, None)
+    if prev_id:
+        try:
+            await client.delete_messages(chat_id, prev_id)
+        except Exception:
+            pass
+    sent = await client.send_message(chat_id, text, reply_markup=reply_markup, disable_web_page_preview=True)
+    if sent:
+        _user_unlock_message[user_id] = sent.id
+    return sent
 
 def set_active_video_message(user_id: int, message_id: int, chat_id: int, video_uuid: str = None):
     """Set the active message for a user, to be deleted on next action."""
@@ -1491,6 +3146,86 @@ async def delete_broken_video_from_db_and_channel(client: Client, video_uuid: st
         logger.error(f"Failed to delete broken video {video_uuid} from DB/channel: {e}", exc_info=True)
         return False
 
+async def build_video_caption(
+    chat_id: int,
+    video_data: dict,
+    current_position: int,
+    total_videos: int,
+    is_batch: bool = False,
+    is_saved: bool = False,
+    is_shared: bool = False,
+    category_override: str = None,
+) -> str:
+    """Renders the dynamic video player caption using MESSAGE_REGISTRY templates."""
+    custom_caption = video_data.get('custom_caption')
+    if custom_caption:
+        custom_caption = strip_hashtags(custom_caption)
+    custom_caption_block = f"📝 <i>{html.escape(custom_caption)}</i>\n" if custom_caption else ""
+    category_name = html.escape(category_override or video_data.get('category') or 'Default')
+
+    if is_batch:
+        caption, _ = await get_message(
+            "video_caption_batch",
+            position=current_position,
+            total=total_videos,
+            custom_caption_block=custom_caption_block,
+        )
+        return caption
+    if is_saved:
+        caption, _ = await get_message(
+            "video_caption_saved",
+            category=category_name,
+            position=current_position,
+            total=total_videos,
+            custom_caption_block=custom_caption_block,
+        )
+        return caption
+    if is_shared:
+        caption, _ = await get_message(
+            "video_caption_shared",
+            custom_caption_block=custom_caption_block,
+        )
+        return caption
+
+    fake_ratio = get_user_adjusted_fake_ratio(chat_id, video_data['uuid'])
+    caption, _ = await get_message(
+        "video_caption_main",
+        category=category_name,
+        position=current_position,
+        total=total_videos,
+        like_ratio=fake_ratio,
+        custom_caption_block=custom_caption_block,
+    )
+    return caption
+
+
+async def _refresh_video_file_id(client: Client, video_data: dict, context: str = "") -> str:
+    """Re-fetch a video's Telegram file_id from DATA_CHANNEL_ID and persist it in media_collection."""
+    message_id_in_channel = video_data.get('message_id')
+    if not message_id_in_channel:
+        raise ValueError(f"No message_id found in DB for self-healing{context}.")
+
+    healed_message = await client.get_messages(DATA_CHANNEL_ID, message_id_in_channel)
+    if not healed_message or not healed_message.video:
+        raise ValueError(f"Failed to fetch or find video in healed message{context}.")
+
+    new_file_id = healed_message.video.file_id
+    media_collection.update_one({'uuid': video_data['uuid']}, {'$set': {'file_id': new_file_id}})
+    video_data['file_id'] = new_file_id
+    logger.info(f"Database updated with new file_id for video {video_data['uuid']}{context}.")
+    return new_file_id
+
+
+async def _send_post_video_nudge(client: Client, chat_id: int, user_id: int):
+    """Send the post-video navigation nudge with fallback to the main keyboard."""
+    nudge_text, nudge_kb = await get_message("post_video_nudge")
+    await client.send_message(
+        chat_id,
+        nudge_text,
+        reply_markup=nudge_kb or await get_main_keyboard(user_id)
+    )
+
+
 async def send_and_replace_message(
     client: Client,
     chat_id: int,
@@ -1510,8 +3245,7 @@ async def send_and_replace_message(
     Returns (success: bool, sent_message: Message | error_message: str)
     """
     sent_message = None
-    settings = settings_collection.find_one({'_id': 'settings'}) or {}
-    protect_content_for_user = settings.get('protect_content', True)
+    protect_content_for_user = get_cfg_bool("PROTECT_CONTENT", True)
 
     if new_message_type == "video" and not DATA_CHANNEL_ID:
         logger.error("DATA_CHANNEL_ID is not set. Cannot send videos.")
@@ -1521,13 +3255,16 @@ async def send_and_replace_message(
     caption_text = ""
     if new_message_type == "video" and video_data:
         current_position, total_videos = 0, 0
+        is_saved_from_markup = False
+        is_shared_from_markup = False
         if is_batch:
             _, current_position, total_videos = get_video_and_position_batch(batch_id, batch_index)
         else:
-            is_saved_from_markup = False
             if reply_markup:
                 for row in reply_markup.inline_keyboard:
                     for button in row:
+                        if button.callback_data == "shared_nav":
+                            is_shared_from_markup = True
                         if button.callback_data and '|' in button.callback_data:
                             parts = button.callback_data.split('|')
                             if (len(parts) == 3 or len(parts) == 4) and (parts[0] == 'next' or parts[0] == 'prev'):
@@ -1539,39 +3276,15 @@ async def send_and_replace_message(
                 video_data['uuid'], video_data.get('category'), is_saved_from_markup, chat_id
             )
 
-        custom_caption = video_data.get('custom_caption')
-        if custom_caption:
-            custom_caption = strip_hashtags(custom_caption)
-        category_name = video_data.get('category') or 'Default'
-
-        if not is_batch and not is_saved_from_markup:
-            # It's the Get Video menu! Use our premium layout with fake like ratio
-            fake_ratio = get_user_adjusted_fake_ratio(chat_id, video_data['uuid'])
-            caption_text = (
-                f"🎬 <b>Now Playing: {html.escape(category_name)} Collection</b>\n"
-                f"📦 <code>#{current_position}/{total_videos}</code> • ❤️ <code>{fake_ratio}% liked</code>\n"
-            )
-            if custom_caption:
-                caption_text += f"📝 <i>{html.escape(custom_caption)}</i>\n"
-        else:
-            # Other menus (saved, batch, shared links)
-            if is_batch:
-                caption_text = (
-                    f"🎬 <b>Batch Playlist</b>\n"
-                    f"📦 <code>#{current_position}/{total_videos}</code>\n"
-                )
-            elif is_saved_from_markup:
-                caption_text = (
-                    f"🔖 <b>Saved Videos: {html.escape(category_name)} Collection</b>\n"
-                    f"📦 <code>#{current_position}/{total_videos}</code>\n"
-                )
-            else:
-                caption_text = (
-                    f"🔗 <b>Shared Video</b>\n"
-                    f"🍿 <i>Enjoy your watch!</i>\n"
-                )
-            if custom_caption:
-                caption_text += f"📝 <i>{html.escape(custom_caption)}</i>\n"
+        caption_text = await build_video_caption(
+            chat_id=chat_id,
+            video_data=video_data,
+            current_position=current_position,
+            total_videos=total_videos,
+            is_batch=is_batch,
+            is_saved=is_saved_from_markup,
+            is_shared=is_shared_from_markup,
+        )
 
     # --- Delete Old Message if Forced ---
     if force_new_message and message_id_to_edit_or_delete:
@@ -1591,32 +3304,27 @@ async def send_and_replace_message(
                 sent_message = await client.edit_message_media(
                     chat_id=chat_id,
                     message_id=message_id_to_edit_or_delete,
-                    media=InputMediaVideo(media=video_data['file_id'], caption=caption_text),
+                    media=InputMediaVideo(media=video_data['file_id'], caption=caption_text, supports_streaming=True),
                     reply_markup=reply_markup
                 )
                 logger.info(f"Successfully edited message {message_id_to_edit_or_delete} with video {video_data['uuid']}.")
             except FileReferenceExpired:
                 logger.warning(f"FileReferenceExpired on edit_message_media for video {video_data['uuid']}. Attempting self-healing.")
                 try:
-                    message_id_in_channel = video_data.get('message_id')
-                    if not message_id_in_channel: raise ValueError("No message_id for healing.")
-                    healed_message = await client.get_messages(DATA_CHANNEL_ID, message_id_in_channel)
-                    if not healed_message or not healed_message.video: raise ValueError("Failed to fetch healed message.")
-                    new_file_id = healed_message.video.file_id
-                    media_collection.update_one({'uuid': video_data['uuid']}, {'$set': {'file_id': new_file_id}})
-                    video_data['file_id'] = new_file_id
-                    logger.info(f"DB updated with new file_id for {video_data['uuid']}. Retrying edit.")
-
+                    await _refresh_video_file_id(client, video_data)
                     sent_message = await client.edit_message_media(
                         chat_id=chat_id,
                         message_id=message_id_to_edit_or_delete,
-                        media=InputMediaVideo(media=video_data['file_id'], caption=caption_text),
+                        media=InputMediaVideo(media=video_data['file_id'], caption=caption_text, supports_streaming=True),
                         reply_markup=reply_markup
                     )
                     logger.info(f"Successfully edited message {message_id_to_edit_or_delete} after self-healing.")
                 except Exception as heal_e:
                     logger.error(f"Self-healing or retry-edit failed: {heal_e}. Will send a new message instead.")
                     sent_message = None
+            except (MessageNotModified, MessageIdInvalid) as e:
+                logger.debug(f"edit_message_media ignored harmless exception for {message_id_to_edit_or_delete}: {e}")
+                return True, "Message not modified or already updated."
             except Exception as e:
                 logger.warning(f"Editing message {message_id_to_edit_or_delete} failed with non-healable error: {e}. Will send a new message instead.")
                 sent_message = None
@@ -1658,37 +3366,22 @@ async def send_and_replace_message(
                         video_data['file_id'],
                         caption=caption_text,
                         reply_markup=reply_markup,
-                        protect_content=protect_content_for_user
+                        protect_content=protect_content_for_user,
+                        supports_streaming=True
                     )
                     logger.info(f"Successfully sent video {video_data['uuid']} via send_video fallback.")
                 except FileReferenceExpired:
                     logger.warning(f"FileReferenceExpired for video {video_data['uuid']} on send_video. Attempting self-healing.")
                     try:
-                        message_id_in_channel = video_data.get('message_id')
-                        if not message_id_in_channel:
-                            raise ValueError("No message_id found in DB for self-healing.")
-
-                        healed_message = await client.get_messages(DATA_CHANNEL_ID, message_id_in_channel)
-                        if not healed_message or not healed_message.video:
-                            raise ValueError("Failed to fetch or find video in healed message.")
-
-                        new_file_id = healed_message.video.file_id
-                        logger.info(f"Successfully obtained new file_id for video {video_data['uuid']}: {new_file_id}")
-
-                        media_collection.update_one(
-                            {'uuid': video_data['uuid']},
-                            {'$set': {'file_id': new_file_id}}
-                        )
-                        logger.info(f"Database updated with new file_id for video {video_data['uuid']}.")
-                        video_data['file_id'] = new_file_id
-
+                        await _refresh_video_file_id(client, video_data)
                         logger.info(f"Retrying send_video with healed file_id for {video_data['uuid']}.")
                         sent_message = await client.send_video(
                             chat_id,
                             video_data['file_id'],
                             caption=caption_text,
                             reply_markup=reply_markup,
-                            protect_content=protect_content_for_user
+                            protect_content=protect_content_for_user,
+                            supports_streaming=True
                         )
                         logger.info(f"Successfully sent video {video_data['uuid']} via send_video after self-healing.")
                     except Exception as heal_e:
@@ -1741,43 +3434,29 @@ async def send_and_replace_message(
 
 # --- Keyboards ---
 async def get_main_keyboard(user_id: int) -> ReplyKeyboardMarkup:
-    """Main keyboard for the bot."""
+    """Main keyboard for the bot using customizable button labels."""
+    lbl_get_video, lbl_profile, lbl_saved = get_main_keyboard_labels()
     buttons = [
-        [KeyboardButton("🎞️ Get Video")],
-        [KeyboardButton("👤 Profile"), KeyboardButton("🔖 Saved Videos")]
+        [KeyboardButton(lbl_get_video)],
+        [KeyboardButton(lbl_profile), KeyboardButton(lbl_saved)]
     ]
     return ReplyKeyboardMarkup(buttons, resize_keyboard=True)
 
 def generate_token_earning_keyboard(ad_url: str, is_pending_content: bool = False, user_id: int = None, remove_tutorial: bool = False) -> InlineKeyboardMarkup:
-    """Generates the keyboard for token earning options with conditional buttons."""
-    buttons = []
-
-    if user_id:
-        banked_count = get_banked_tokens_count(user_id)
-        if banked_count > 0:
-            buttons.append([InlineKeyboardButton(f"🔋 Activate Token (Bank: {banked_count})", callback_data="activate_bank_token")])
-
-    if not SHORTENER_DISABLED:
-        buttons.append([InlineKeyboardButton(f"🔓 Unlock {int(config.TOKEN_ACCESS_HOURS)}-Hour Access (Watch Ad)", url=ad_url)])
-
-    if user_id:
-        ssrb_link = f"https://t.me/savefilesharebot?start=verify_for_atdb_{user_id}"
-        v_btn_text = "✅ Verify You're Human" if SHORTENER_DISABLED else "🔐 Human Verification"
-        buttons.append([InlineKeyboardButton(v_btn_text, url=ssrb_link)])
-        buttons.append([InlineKeyboardButton("📤 Upload & Earn", callback_data="upload_btn")])
-
-    if not TOKEN_BUTTON_DISABLED:
-        vip_text = "🔴 Get Red Token"
-        buttons.append([InlineKeyboardButton(vip_text, url=config.BUY_BOT_URL)])
-
-    if not SHORTENER_DISABLED:
-        buttons.append([InlineKeyboardButton("🔗 Refer & Earn", callback_data="refer_and_earn_inline")])
-    elif user_id:
-        buttons.append([InlineKeyboardButton("🔗 Refer & Earn", callback_data="refer_and_earn_inline")])
-
-    # Always append the Refresh button when we display the token required/earning screen
-    buttons.append([InlineKeyboardButton("🔄 Refresh Status", callback_data="reload_pending_content")])
-    return InlineKeyboardMarkup(buttons)
+    """Generates the keyboard for token earning options using dynamic config & registry buttons."""
+    msg_key = "token_earning_shortener_off" if get_cfg_bool("SHORTENER_DISABLED", False) else "access_limit_reached"
+    entry = get_msg_entry(msg_key)
+    ssrb_bot = get_cfg_str("VERIFICATION_BOT_USERNAME", "savefilesharebot").lstrip("@")
+    ssrb_link = f"https://t.me/{ssrb_bot}?start=verify_for_atdb_{user_id}" if user_id else ""
+    kb = build_buttons_from_entry(
+        entry,
+        user_id=user_id,
+        ad_url=ad_url or "",
+        ssrb_link=ssrb_link,
+        buy_url=get_cfg_str("BUY_BOT_URL", config.BUY_BOT_URL),
+        token_access_hours=int(get_cfg_float("TOKEN_ACCESS_HOURS", 6.0)),
+    )
+    return kb or InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Status", callback_data="reload_pending_content")]])
 
 def category_keyboard() -> InlineKeyboardMarkup:
     """Keyboard for selecting video categories, with 3 buttons per row."""
@@ -1916,42 +3595,41 @@ def referral_keyboard(ref_link: str) -> InlineKeyboardMarkup:
     return None
 
 def get_premium_only_text() -> str:
-    """Returns the text highlighting only Red Token benefits."""
-    return (
-        "✨ <b>Red Token User Benefits</b> ✨\n\n"
-        "✅ <b>Unlimited Saved Videos</b> — keep as many bookmarks as you like.\n"
-        "✅ <b>Direct Video Downloads</b> — instantly get the actual file with no restrictions.\n"
-        "✅ <b>No Ad Refresh Needed</b> — enjoy uninterrupted access for your entire active period.\n"
-        "✅ <b>Bookmarks Never Deleted</b> — your saved videos are safe.\n"
-        "✅ <b>Priority Content Delivery</b> — faster, reliable downloads so you always get the video.\n\n"
-        f"💳 Get Red Token for just <b>₹{config.PREMIUM_MONTH_PRICE_INR}/month</b> and enjoy all benefits instantly! 🚀"
+    """Returns the dynamic text highlighting Red Token (VIP) benefits."""
+    entry = get_msg_entry("vip_upsell_message")
+    return safe_format(
+        entry.get("text", ""),
+        paybot_label=get_cfg_str("PAYBOT_USERNAME_LABEL", "@ShareSins_paybot"),
+        buy_url=get_cfg_str("BUY_BOT_URL", config.BUY_BOT_URL),
+        trial_price=get_cfg_int("PREMIUM_TRIAL_PRICE_INR", 33),
+        month_price=get_cfg_int("PREMIUM_MONTH_PRICE_INR", 99),
     )
 
 def buy_token_keyboard() -> InlineKeyboardMarkup or None:
     """Keyboard for buying tokens."""
-    if TOKEN_BUTTON_DISABLED:
+    if get_cfg_bool("TOKEN_BUTTON_DISABLED", False):
         return None
-    btn_text = "🔴 Get Red Token"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(btn_text, url=config.BUY_BOT_URL)]
-    ])
+    entry = get_msg_entry("vip_upsell_message")
+    return build_buttons_from_entry(
+        entry,
+        paybot_label=get_cfg_str("PAYBOT_USERNAME_LABEL", "@ShareSins_paybot"),
+        buy_url=get_cfg_str("BUY_BOT_URL", config.BUY_BOT_URL),
+    )
 
 def saved_category_keyboard(user_id: int) -> InlineKeyboardMarkup:
     """
     Generates an inline keyboard with categories from which the user has saved videos.
     """
-    user_doc = users_collection.find_one({'user_id': user_id})
+    user_doc = users_collection.find_one({'user_id': user_id}, {'bookmarked_videos': 1})
     if not user_doc or not user_doc.get('bookmarked_videos'):
         return InlineKeyboardMarkup([[InlineKeyboardButton("😔 No Saved Videos Yet", callback_data="no_saved_videos")]])
 
-    bookmarked_videos = user_doc['bookmarked_videos']
-
-    # Get unique categories from bookmarked videos
+    uuids = [b['uuid'] for b in user_doc['bookmarked_videos'] if b.get('uuid')]
     saved_categories = set()
-    for bookmark in bookmarked_videos:
-        video_data = get_video_by_uuid(bookmark['uuid'])
-        if video_data and video_data.get('category'):
-            saved_categories.add(video_data['category'])
+    if uuids:
+        for v in media_collection.find({'uuid': {'$in': uuids}, 'banned': {'$ne': True}}, {'category': 1}):
+            if v.get('category'):
+                saved_categories.add(v['category'])
 
     if not saved_categories:
         return InlineKeyboardMarkup([[InlineKeyboardButton("😔 No Valid Saved Videos Yet", callback_data="no_valid_saved_videos")]])
@@ -2002,8 +3680,7 @@ async def handle_token_refresh(user_id: int, ad_code: str) -> tuple[bool, str]:
             return False, "💡 You already have active premium access. No need to refresh yet! Enjoy the videos! 🥳"
 
         # Bypass detection logic
-        settings = settings_collection.find_one({'_id': 'bot_settings'})
-        bypass_limit_seconds = settings.get('bypass_limit_seconds', 0) if settings else 0
+        bypass_limit_seconds = get_cfg_int("BYPASS_LIMIT_SECONDS", 0)
 
         if bypass_limit_seconds > 0:
             log_entry = shortener_logs_collection.find_one({'ad_code': ad_code, 'user_id': user_id})
@@ -2018,16 +3695,12 @@ async def handle_token_refresh(user_id: int, ad_code: str) -> tuple[bool, str]:
                     # Generate a new token and link
                     new_ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
                     shortener_logs_collection.insert_one({'ad_code': new_ad_code, 'user_id': user_id, 'created_at': datetime.now(timezone.utc)})
-                    long_url = f"https://t.me/{config.BOT_USERNAME[1:]}?start=token_{new_ad_code}"
+                    long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{new_ad_code}"
                     new_ad_url = await get_shortener_config_and_shorten_url(long_url)
 
                     # Send the bypass message and the new link
-                    await bot.send_message(user_id, "Bypass detected! Your access link has been blocked.")
-                    await bot.send_message(
-                        user_id,
-                        "Please try again with this new link:",
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔓 Try New Link", url=new_ad_url)]])
-                    )
+                    bp_text, bp_kb = await get_message("token_bypass_detected", new_ad_url=new_ad_url)
+                    await bot.send_message(user_id, bp_text, reply_markup=bp_kb)
                     return False, "" # Return False and an empty message as the messages have been sent
 
         decoded = b64_to_str(ad_code)
@@ -2038,9 +3711,15 @@ async def handle_token_refresh(user_id: int, ad_code: str) -> tuple[bool, str]:
         try:
             code_user_id_str, timestamp_str = decoded.split(':', 1)
             code_user_id = int(code_user_id_str)
+            link_ts = int(timestamp_str)
         except ValueError:
             logger.error(f"User {user_id} provided invalid token refresh code format: {ad_code}")
             return False, "Invalid token refresh link format. 🐛"
+
+        ttl_seconds = get_cfg_int("REFRESH_TOKEN_LINK_EXPIRY_SECONDS", 21600)
+        if ttl_seconds > 0 and (get_current_time() - link_ts) > ttl_seconds:
+            logger.warning(f"User {user_id} used expired token refresh link ({ad_code}).")
+            return False, "⏳ This token refresh link has expired. Please generate a new one. 🔄"
 
         if code_user_id != user_id:
             logger.warning(f"User {user_id} attempted to use another user's token refresh link ({code_user_id}).")
@@ -2050,11 +3729,13 @@ async def handle_token_refresh(user_id: int, ad_code: str) -> tuple[bool, str]:
             logger.warning(f"User {user_id} attempted to reuse token refresh link: {ad_code}")
             return False, "This token refresh link has already been used. Please generate a new one. 🔄"
 
-        added_token = add_token(user_id, config.REFRESH_BONUS * config.TOKEN_EXPIRY, is_admin_granted=False)
+        bonus = get_cfg_int("REFRESH_BONUS", 1)
+        added_token = add_token(user_id, bonus * get_cfg_int("TOKEN_EXPIRY", 21600), is_admin_granted=False)
         if added_token:
             refresh_tokens_used_collection.insert_one({'ad_code': ad_code, 'used_at': datetime.now(timezone.utc)})
             logger.info(f"Token added for user {user_id} via refresh. Token is banked.")
-            return True, f"🎉 <b>Success!</b> You got {config.REFRESH_BONUS} token. It has been added to your bank. Activate it whenever you need access! 🏦"
+            succ_text, _ = await get_message("token_refresh_success", bonus=bonus)
+            return True, succ_text
         else:
             return False, "❌ <b>Something went wrong!</b>\nFailed to add token. Please try again later. 🛠️"
     except Exception as e:
@@ -2074,15 +3755,23 @@ async def is_rate_limited(user_id: int) -> bool:
     if is_admin(user_id):
         return False
 
+    window = get_cfg_int("RATE_LIMIT_WINDOW", 120)
+    max_req = get_cfg_int("RATE_LIMIT_MAX", 60)
     now = time.time()
-    cutoff = now - RATE_LIMIT_WINDOW
+    cutoff = now - window
 
     timestamps = [t for t in _user_rate_limits[user_id] if t > cutoff]
     timestamps.append(now)
     _user_rate_limits[user_id] = timestamps
 
-    if len(timestamps) > RATE_LIMIT_MAX:
-        logger.warning(f"User {user_id} is rate limited. Current requests: {len(timestamps)}, Max: {RATE_LIMIT_MAX}")
+    # Periodically clean up stale keys from inactive users
+    if len(_user_rate_limits) > 5000:
+        stale_keys = [uid for uid, ts in list(_user_rate_limits.items()) if not ts or max(ts) < cutoff]
+        for uid in stale_keys:
+            _user_rate_limits.pop(uid, None)
+
+    if len(timestamps) > max_req:
+        logger.warning(f"User {user_id} is rate limited. Current requests: {len(timestamps)}, Max: {max_req}")
         return True
     return False
 
@@ -2113,19 +3802,10 @@ async def upload_cmd(client: Client, message: Message):
         await send_force_subscribe_message(client, user_id)
         return
 
-    instructions = (
-        "📤 <b>Contribute & Earn!</b> 🌶️\n\n"
-        "Share your videos to earn exclusive access tokens! 🎁\n\n"
-        "<b>Steps:</b>\n"
-        "1. Tap '📤 Send Video Now' below to pick a category.\n"
-        "2. Send your video(s) directly to this chat.\n\n"
-        f"⚡ <b>Instant Reward:</b> You get <b>{UPLOAD_CONFIG['temp_scrolls_amount']} scrolls</b> immediately for each upload! ⏳"
+    instructions, reply_markup = await get_message(
+        "upload_instructions",
+        scrolls_amount=UPLOAD_CONFIG.get('temp_scrolls_amount', 20)
     )
-
-    reply_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📤 Send Video Now", callback_data="upl_start_cat")]
-    ])
-
     await message.reply(instructions, reply_markup=reply_markup)
 
 @bot.on_callback_query(filters.regex(r"^upload_btn$"))
@@ -2138,19 +3818,10 @@ async def upload_btn_callback(client: Client, callback_query: CallbackQuery):
         await send_force_subscribe_message(client, user_id)
         return
 
-    instructions = (
-        "📤 <b>Contribute & Earn!</b> 🌶️\n\n"
-        "Share your videos to earn exclusive access tokens! 🎁\n\n"
-        "<b>Steps:</b>\n"
-        "1. Tap '📤 Send Video Now' below to pick a category.\n"
-        "2. Send your video(s) directly to this chat.\n\n"
-        f"⚡ <b>Instant Reward:</b> You get <b>{UPLOAD_CONFIG['temp_scrolls_amount']} scrolls</b> immediately for each upload! ⏳"
+    instructions, reply_markup = await get_message(
+        "upload_instructions",
+        scrolls_amount=UPLOAD_CONFIG.get('temp_scrolls_amount', 20)
     )
-
-    reply_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📤 Send Video Now", callback_data="upl_start_cat")]
-    ])
-
     await callback_query.message.reply(instructions, reply_markup=reply_markup)
     await callback_query.answer()
 
@@ -2164,8 +3835,8 @@ async def activate_bank_token_callback(client: Client, callback_query: CallbackQ
         await callback_query.answer(message, show_alert=True)
         # Refresh the keyboard to reflect updated bank count or remove the button
         ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
-        long_url = f"https://t.me/{config.BOT_USERNAME[1:]}?start=token_{ad_code}"
-        ad_url = await get_shortener_config_and_shorten_url(long_url) if not SHORTENER_DISABLED else ""
+        long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{ad_code}"
+        ad_url = await get_shortener_config_and_shorten_url(long_url) if not get_cfg_bool("SHORTENER_DISABLED", False) else ""
 
         # Check if we should use the "pending content" version of the keyboard
         is_pending = "Access Token Required" in callback_query.message.text or "Almost there" in callback_query.message.text
@@ -2260,11 +3931,11 @@ async def start_cmd(client: Client, message: Message):
                 'last_premium_check_status': False, 'last_viewed_per_category': {}, 'pending_command': None,
                 'new_user_scrolls_used': 0, 'has_claimed_special_token': False,
                 'has_seen_free_scroll_popup': False,
-                'free_scroll_usage': {'count': 0, 'reset_at': datetime.now(timezone.utc) + timedelta(hours=config.FREE_SCROLL_RESET_HOURS)},
-                'free_batch_usage': {'claimed_batches': [], 'reset_at': datetime.now(timezone.utc) + timedelta(hours=config.FREE_LIMIT_RESET_HOURS)},
-                'free_video_usage': {'count': 0, 'reset_at': datetime.now(timezone.utc) + timedelta(hours=config.FREE_VIDEO_RESET_HOURS)},
+                'free_scroll_usage': {'count': 0, 'reset_at': datetime.now(timezone.utc) + timedelta(hours=get_cfg_int("FREE_SCROLL_RESET_HOURS", 6))},
+                'free_batch_usage': {'claimed_batches': [], 'reset_at': datetime.now(timezone.utc) + timedelta(hours=get_cfg_int("FREE_LIMIT_RESET_HOURS", 12))},
+                'free_video_usage': {'count': 0, 'reset_at': datetime.now(timezone.utc) + timedelta(hours=get_cfg_int("FREE_VIDEO_RESET_HOURS", 24))},
                 'temp_scrolls': [],
-                'permanent_scrolls': 0,
+                'permanent_scrolls': get_cfg_int("NEW_USER_SCROLLS", 0),
                 'upload_stats': {
                     'total_uploads': 0,
                     'pending_count': 0,
@@ -2272,19 +3943,23 @@ async def start_cmd(client: Client, message: Message):
                     'daily_uploads': {'count': 0, 'reset_at': datetime.now(timezone.utc) + timedelta(hours=24)}
                 }
             })
-            # Grant 2 days active normal token to new user
-            add_token(user_id, duration_seconds=172800, is_admin_granted=False, is_activated=True)
-            logger.info(f"New user registered: {user_id}, received 2-day active normal token and {config.NEW_USER_SCROLLS} free scrolls.")
+            # Grant 2 days active normal token to new user (configurable via NEW_USER_TOKEN_DAYS, default 2)
+            new_user_token_days = get_cfg_int("NEW_USER_TOKEN_DAYS", 2)
+            if new_user_token_days > 0:
+                add_token(user_id, duration_seconds=new_user_token_days * 86400, is_admin_granted=False, is_activated=True)
+            logger.info(f"New user registered: {user_id}, received {new_user_token_days}-day active normal token and {get_cfg_int('NEW_USER_SCROLLS')} free scrolls.")
 
             # Handle referral for the newly created user
             if deep_link_arg:
                 referrer_id = handle_referral(user_id, deep_link_arg)
                 if referrer_id:
                     try:
-                        await client.send_message(
-                            referrer_id,
-                            f"🎉 <b>Referral Bonus!</b> Your friend, {first_name_safe}, joined! You've received {config.REFERRAL_BONUS} token. 🤩"
+                        ref_text, ref_kb = await get_message(
+                            "referral_bonus_notify",
+                            first_name=first_name_safe,
+                            referral_bonus=get_cfg_int('REFERRAL_BONUS', 1)
                         )
+                        await client.send_message(referrer_id, ref_text, reply_markup=ref_kb)
                     except Exception as e:
                         logger.warning(f"Failed to notify referrer {referrer_id}: {e}")
 
@@ -2294,20 +3969,12 @@ async def start_cmd(client: Client, message: Message):
             user = users_collection.find_one({'user_id': user_id})
 
         # --- Step 1.5: Age Verification check ---
-        if not user or not user.get('age_verified', False):
+        if get_cfg_bool("AGE_VERIFICATION_ENABLED", True) and (not user or not user.get('age_verified', False)):
             if deep_link_arg:
                 users_collection.update_one({'user_id': user_id}, {'$set': {'pending_command': deep_link_arg}})
-            await message.reply(
-                "🔞 <b>Age Verification Required</b> 🔞\n\n"
-                "Are you 18 years old or older? You must be an adult to use this bot.\n\n"
-                "📝 <i>By clicking Yes, you agree to our <a href='https://t.me/privacy_policy7/6'>Privacy Policy</a>.</i>",
-                reply_markup=InlineKeyboardMarkup([
-                    [
-                        InlineKeyboardButton("✅ Yes (I am 18+)", callback_data="age_yes"),
-                        InlineKeyboardButton("❌ No", callback_data="age_no")
-                    ]
-                ])
-            )
+            privacy_url = get_cfg_str("PRIVACY_POLICY_URL", "https://t.me/privacy_policy7/6")
+            text, buttons = await get_message("age_verification", privacy_policy_url=privacy_url)
+            await message.reply(text, reply_markup=buttons)
             return
 
         # --- Step 2: Check channel membership for ALL users ---
@@ -2318,19 +3985,23 @@ async def start_cmd(client: Client, message: Message):
                 users_collection.update_one({'user_id': user_id}, {'$set': {'pending_command': deep_link_arg}})
 
             # Prepare custom force-sub message based on user state
-            custom_text = None
             if is_new_user:
-                part1 = f"✨ <b>Welcome {first_name_safe} to our Spicy Collection!</b> 🌶️\n\n"
-                part2 = (
+                fsub_note = (
                     "To watch the video you requested, you just need to join our updates channels first.\n\n"
                     "Once joined, tap the <b>🔄 Try Again</b> button below and I will immediately deliver your video! 🚀"
                 ) if deep_link_arg else (
                     "Please join our updates channels below to access the ultimate video library.\n\n"
                     "Once you join, tap the <b>🔄 Try Again</b> button to unlock everything! 🚀"
                 )
-                custom_text = part1 + part2
-
-            await send_force_subscribe_message(client, user_id, custom_text=custom_text)
+                text, buttons = await get_message(
+                    "force_subscribe_new_user",
+                    first_name=first_name_safe,
+                    fsub_action_note=fsub_note
+                )
+                await send_force_subscribe_message(client, user_id, custom_text=text, custom_buttons=buttons)
+            else:
+                text, buttons = await get_message("force_subscribe", first_name=first_name_safe)
+                await send_force_subscribe_message(client, user_id, custom_text=text, custom_buttons=buttons)
             return
 
         # --- Step 3: User has joined. Handle the request. ---
@@ -2392,9 +4063,10 @@ async def start_cmd(client: Client, message: Message):
                         create_tracked_task(start_cmd(client, mock_message))
 
                 elif deep_link_type == 'video_share':
-                    if not has_free_video_access(user_id):
-                        users_collection.update_one({'user_id': user_id}, {'$set': {'pending_command': deep_link_arg}})
-                        await send_token_earning_options(client, message, is_pending_content=True)
+                    if not await check_gate_requirement(
+                        "on_shared_video_click", client, user_id, message.chat.id,
+                        message_obj=message, pending_deep_link=deep_link_arg
+                    ):
                         return
                     success, result = await handle_shared_video(client, user_id, deep_link_data)
                     if not success:
@@ -2407,14 +4079,9 @@ async def start_cmd(client: Client, message: Message):
                             force_new_message=True
                         )
                         if sent_success:
-                            if not user_can_access_video(user_id):
-                                mark_free_video_used(user_id)
+                            record_gate_consumption("on_shared_video_click", user_id)
                             save_history(user_id, video['uuid'], video['category'])
-                            await client.send_message(
-                                message.chat.id,
-                                "🍿 <b>Enjoying the video?</b> Tap <b>'👀 Watch More'</b> below or use the keyboard to browse unlimited content instantly! 🚀",
-                                reply_markup=await get_main_keyboard(user_id)
-                            )
+                            await _send_post_video_nudge(client, message.chat.id, user_id)
 
                 elif deep_link_type == 'batch':
                     batch_doc = video_batches_collection.find_one({'batch_id': deep_link_data})
@@ -2432,15 +4099,13 @@ async def start_cmd(client: Client, message: Message):
                             )
                             if sent_success:
                                 user_session_history[user_id] = {'category': video['category'], 'videos': [video['uuid']], 'position': 0, 'is_get_video': False, 'batch_id': deep_link_data}
-                                await client.send_message(
-                                    message.chat.id,
-                                    "🍿 <b>Enjoying the video?</b> Tap <b>'👀 Watch More'</b> below or use the keyboard to browse unlimited content instantly! 🚀",
-                                    reply_markup=await get_main_keyboard(user_id)
-                                )
+                                await _send_post_video_nudge(client, message.chat.id, user_id)
 
                 elif deep_link_type == 'getvideo':
-                    if not has_free_video_access(user_id, limit=2):
-                        await send_access_limit_reached_message(client, user_id)
+                    if not await check_gate_requirement(
+                        "on_daily_limit_hit", client, user_id, message.chat.id,
+                        free_limit=get_cfg_int("GETVIDEO_MIN_ACCESS_LIMIT", 2)
+                    ):
                         return
                     video = get_random_video()
                     if not video:
@@ -2452,29 +4117,15 @@ async def start_cmd(client: Client, message: Message):
                             force_new_message=True
                         )
                         if sent_success:
-                            mark_free_video_used(user_id)
+                            record_gate_consumption("on_daily_limit_hit", user_id)
                             user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
                             save_history(user_id, video['uuid'], "default (all)")
-                            await client.send_message(
-                                message.chat.id,
-                                "🍿 <b>Enjoying the video?</b> Tap <b>'👀 Watch More'</b> below or use the keyboard to browse unlimited content instantly! 🚀",
-                                reply_markup=await get_main_keyboard(user_id)
-                            )
+                            await _send_post_video_nudge(client, message.chat.id, user_id)
             finally:
                 if loading_msg: await loading_msg.delete()
         elif is_new_user: # New user, already joined, no deep link
-            welcome_inline_keyboard = InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("🎞️ Get Video", callback_data="get_default_video"),
-                    InlineKeyboardButton("📤 Upload & Earn", callback_data="upload_btn")
-                ]
-            ])
-            await message.reply(
-                f"🎉 <b>Welcome {first_name_safe} to our Spicy Collection!</b> 🌶️\n\n"
-                f"You have unlocked exclusive access to our spicy library. Enjoy unlimited content on demand! ✨\n\n"
-                f"👉 <b>Tap '🎞️ Get Video' below</b> to instantly launch a random video or browse by categories! 🚀",
-                reply_markup=welcome_inline_keyboard
-            )
+            text, buttons = await get_message("welcome_new_user", first_name=first_name_safe)
+            await message.reply(text, reply_markup=buttons)
             # Send small follow-up message to initialize the custom main reply keyboard
             await client.send_message(
                 message.chat.id,
@@ -2482,17 +4133,8 @@ async def start_cmd(client: Client, message: Message):
                 reply_markup=await get_main_keyboard(user_id)
             )
         else: # Existing user, no deep link
-            welcome_inline_keyboard = InlineKeyboardMarkup([
-                [
-                    InlineKeyboardButton("🎞️ Get Video", callback_data="get_default_video"),
-                    InlineKeyboardButton("📤 Upload & Earn", callback_data="upload_btn")
-                ]
-            ])
-            await message.reply(
-                f"👋 <b>Welcome back, {first_name_safe}!</b> 🌶️\n\n"
-                f"Ready for your next watch? Tap <b>'🎞️ Get Video'</b> below to start exploring your favorites! 🍿",
-                reply_markup=welcome_inline_keyboard
-            )
+            text, buttons = await get_message("welcome_returning_user", first_name=first_name_safe)
+            await message.reply(text, reply_markup=buttons)
             # Send small follow-up message to initialize the custom main reply keyboard
             await client.send_message(
                 message.chat.id,
@@ -2547,20 +4189,13 @@ async def reload_pending_content_callback(client: Client, callback_query: Callba
     if not user_can_access_video(user_id):
         ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
         shortener_logs_collection.insert_one({'ad_code': ad_code, 'user_id': user_id, 'created_at': datetime.now(timezone.utc)})
-        long_url = f"https://t.me/{config.BOT_USERNAME[1:]}?start=token_{ad_code}"
-        ad_url = await get_shortener_config_and_shorten_url(long_url) if not SHORTENER_DISABLED else ""
+        long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{ad_code}"
+        ad_url = await get_shortener_config_and_shorten_url(long_url) if not get_cfg_bool("SHORTENER_DISABLED", False) else ""
 
-        info_text = (
-            "💡 Information \n\n"
-            " Here's how to get your token! 🚀 \n\n"
-            " Hey 💕 unlimited money hack, \n\n"
-            " Your Ads token is expired. Please refresh your token by clicking the button below and try again. 👇 \n\n"
-            " Token Timeout: 24 hours ⏰ \n\n"
-            " What is a token? \n\n"
-            " This is an ads token. If you pass 1 ad, you can use the bot for 24 hours after passing the ad. It's that simple! ✨ \n\n"
-            " ‼️ APPLE/IPHONE USERS: Copy the token link and open it in a Chrome browser for best experience. 🍎"
-        )
-        reply_markup = generate_token_earning_keyboard(ad_url, is_pending_content=True, user_id=user_id, remove_tutorial=True)
+        msg_key = "token_earning_shortener_off" if get_cfg_bool("SHORTENER_DISABLED", False) else "token_earning_info"
+        info_text, reply_markup = await get_message(msg_key, user_id=user_id, ad_url=ad_url)
+        if not reply_markup:
+            reply_markup = generate_token_earning_keyboard(ad_url, is_pending_content=True, user_id=user_id, remove_tutorial=True)
 
         await callback_query.message.reply(
             info_text,
@@ -2595,11 +4230,8 @@ async def reload_pending_content_callback(client: Client, callback_query: Callba
 @bot.on_callback_query(filters.regex(r"^shared_nav$"))
 async def shared_nav_callback(client: Client, callback_query: CallbackQuery):
     """Handles navigation for single shared videos."""
-    await callback_query.answer(
-        "✨ You've watched all the videos from this menu! ✨\n\n"
-        "To watch more videos like this, click 'Watch More'.",
-        show_alert=True
-    )
+    popup_text, _ = await get_message("end_of_list_popup")
+    await callback_query.answer(popup_text[:200], show_alert=True)
 
 @bot.on_callback_query(filters.regex(r"^watch_more$"))
 async def watch_more_callback(client: Client, callback_query: CallbackQuery):
@@ -2613,11 +4245,10 @@ async def watch_more_callback(client: Client, callback_query: CallbackQuery):
         await callback_query.message.delete()
         clear_active_video_message(user_id)
 
-        if not await check_membership(client, user_id):
-            await send_force_subscribe_message(client, user_id)
+        if not await _ensure_membership_and_rate(
+            client, user_id, chat_id, callback_query=callback_query, check_rate=False
+        ):
             return
-
-        create_tracked_task(check_premium_status_and_notify(client, user_id))
 
         if await is_rate_limited(user_id):
             await client.send_message(chat_id, "⚠️ You're clicking too fast! Please wait a moment. ⏳")
@@ -2626,9 +4257,11 @@ async def watch_more_callback(client: Client, callback_query: CallbackQuery):
 
         users_collection.update_one({'user_id': user_id}, {'$set': {'has_seen_free_scroll_popup': False}})
 
-        if not has_free_video_access(user_id, limit=2):
-            await callback_query.answer("Human verification required! 🔐", show_alert=True)
-            await send_token_earning_options(client, callback_query.message)
+        if not await check_gate_requirement(
+            "on_daily_limit_hit", client, user_id, chat_id,
+            callback_query=callback_query, message_obj=callback_query.message,
+            free_limit=get_cfg_int("GETVIDEO_MIN_ACCESS_LIMIT", 2)
+        ):
             return
 
         wait_msg = await client.send_message(chat_id, "Just a moment...")
@@ -2653,7 +4286,7 @@ async def watch_more_callback(client: Client, callback_query: CallbackQuery):
         )
 
         if sent_success:
-            mark_free_video_used(user_id)
+            record_gate_consumption("on_daily_limit_hit", user_id)
             user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
             save_history(user_id, video['uuid'], "default (all)")
         else:
@@ -2678,18 +4311,8 @@ async def help_cmd(client: Client, message: Message):
     user_mention_safe = html.escape(message.from_user.first_name) if message.from_user.first_name else "there"
     create_tracked_task(check_premium_status_and_notify(client, user_id))
 
-    reply_markup = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 Support", url=config.BUY_BOT_URL)]
-    ])
-
-    await message.reply(
-        f"👋 <b>Hey {user_mention_safe}! Here's how to use the bot:</b> 📚\n\n"
-        f"• <b>🎞️ Get Video</b>: Browse, watch, and discover spicy content on-demand.\n"
-        f"• <b>👤 Profile</b>: Check your status, session tokens, scrolls remaining, and referrals.\n"
-        f"• <b>🔖 Saved Videos</b>: View or manage your personalized bookmark collection.\n\n"
-        f"💡 <i>Have any issues or questions? Click below to contact our support team. Enjoy! 🌶️</i>",
-        reply_markup=reply_markup
-    )
+    help_text, reply_markup = await get_message("help_message", first_name=user_mention_safe)
+    await message.reply(help_text, reply_markup=reply_markup)
 
 @bot.on_message(filters.command("helpadmin") & filters.private & admin_only)
 async def help_admin_cmd(client: Client, message: Message):
@@ -2710,6 +4333,8 @@ async def help_admin_cmd(client: Client, message: Message):
         "- /deletevideo: Interactive deletion\n"
         "- /batchvideoadd: Create shareable batch\n\n"
         "**Bot Configuration:**\n"
+        "- /setmsg: Edit messages, buttons & gate routing\n"
+        "- /setconfig (/settings): Live bot settings dashboard\n"
         "- /configupload: Manage rewards/limits\n"
         "- /setdata: Set video storage channel\n"
         "- /setfsub: Manage join-to-use channels\n"
@@ -2795,122 +4420,142 @@ async def profile_cmd(client: Client, message: Message):
         is_premium = is_premium_user(user_id)
         user_status = "🔴 Red Token User" if is_premium else "✨ Free User"
 
-        if is_premium:
+        if is_premium or user_can_access_video(user_id):
             save_limit_display = f"{len(bookmarked_videos)} / Unlimited"
         else:
-            save_limit_display = f"{len(bookmarked_videos)} / {config.FREE_USER_SAVE_LIMIT}"
+            save_limit_display = f"{len(bookmarked_videos)} / {get_cfg_int('FREE_USER_SAVE_LIMIT', 5)}"
 
-        ref_link = f"https://t.me/{config.BOT_USERNAME[1:]}?start=ref_{user_id}"
+        ref_link = f"https://t.me/{get_bot_username_clean()}?start=ref_{user_id}"
 
-        # Determine next milestone
-        milestone_tiers = [5, 10, 20, 50]
-        next_milestone = "All Milestone Rewards Unlocked! 🏆"
+        # Determine next milestone & list from live milestones
+        milestones_cfg = get_referral_milestones()
+        milestone_tiers = sorted([int(k) for k, v in milestones_cfg.items() if v.get("enabled", True)])
+        next_milestone = "All Unlocked! 🏆"
         for m in milestone_tiers:
             if referral_count < m:
-                next_milestone = f"<code>{referral_count}/{m}</code> for next Milestone reward! 🎁"
+                next_milestone = f"<code>{referral_count}/{m}</code>"
                 break
 
-        profile_text = (
-            f"👤 <b>USER PROFILE</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"👑 <b>Status:</b> {user_status}\n"
-            f"🪙 <b>Active Session Tokens:</b> <code>{tokens_count}</code>\n"
-            f"🏦 <b>Banked Tokens:</b> <code>{banked_tokens}</code>\n"
-            f"📜 <b>Remaining Scrolls:</b> <code>{total_scrolls}</code>\n"
-            f"🔖 <b>Saved Videos:</b> <code>{save_limit_display}</code>\n"
-            f"👥 <b>Total Referrals:</b> <code>{referral_count}</code>\n"
-            f"🏆 <b>Milestones:</b> {next_milestone}\n\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"🔗 <b>Your Referral Link:</b>\n"
-            f"<code>{html.escape(ref_link)}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"🎁 <i>Milestone Rewards:</i>\n"
-            f"• 5 Referrals: 1 Day Red Token 🔴\n"
-            f"• 10 Referrals: 3 Days Red Token 🔴\n"
-            f"• 20 Referrals: 7 Days Red Token 🔴\n"
-            f"• 50 Referrals: 30 Days Red Token 🔴\n\n"
-            f"🎁 <i>Share your link with friends to earn additional tokens and scrolls automatically!</i>"
+        milestones_lines = []
+        for m in milestone_tiers:
+            m_data = milestones_cfg.get(str(m), {})
+            milestones_lines.append(f"• {m} Referrals → {m_data.get('days', 0)} Day(s) VIP")
+        milestones_list = "\n".join(milestones_lines) if milestones_lines else "• Milestones disabled"
+
+        profile_text, profile_kb = await get_message(
+            "profile_template",
+            user_id=user_id,
+            user_status=user_status,
+            tokens_count=tokens_count,
+            banked_tokens=banked_tokens,
+            total_scrolls=total_scrolls,
+            save_limit_display=save_limit_display,
+            referral_count=referral_count,
+            next_milestone=next_milestone,
+            ref_link=html.escape(ref_link),
+            milestones_list=milestones_list,
         )
 
-        await message.reply(profile_text, reply_markup=await get_main_keyboard(user_id))
+        await message.reply(profile_text, reply_markup=profile_kb or await get_main_keyboard(user_id))
         logger.info(f"User {user_id}: Profile sent successfully.")
     except Exception as e:
         logger.error(f"User {user_id} failed to send profile: {e}", exc_info=True)
         await handle_error(client, message, e)
 
 
-@bot.on_message(filters.regex("^🎞️ Get Video$") & filters.private)
+def _match_main_kb_label(idx: int):
+    def _flt(_, __, message: Message):
+        if not message.text:
+            return False
+        labels = get_main_keyboard_labels()
+        if message.text == labels[idx]:
+            return True
+        # Also match previous labels so existing users' keyboards still work until /start refreshes them
+        other_active = {labels[i] for i in range(len(labels)) if i != idx}
+        return message.text in _MAIN_KB_PREVIOUS_LABELS[idx] and message.text not in other_active
+    return filters.create(_flt)
+
+@bot.on_message(_match_main_kb_label(0) & filters.private)
 async def get_video(client: Client, message: Message):
     """
-    Handles the 'Get Video' button request by immediately showing a random video.
+    Handles the 'Get Video' button request by showing a random video, editing the existing menu in-place if open.
     """
     user_id = message.from_user.id
     chat_id = message.chat.id
     logger.info(f"User {user_id} requested Get Video.")
 
-    # Delete existing active menu if one is already active to ensure only one is active at a time
-    if user_id in active_video_message:
-        try:
-            old_menu = active_video_message[user_id]
-            await client.delete_messages(old_menu['chat_id'], old_menu['message_id'])
-        except Exception:
-            pass
-        clear_active_video_message(user_id)
+    # Delete user's 'Get Video' trigger message to keep chat clean
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
-    # Ensure user is a member of required channels
-    if not await check_membership(client, user_id):
-        await send_force_subscribe_message(client, user_id)
+    if user_id in processing_navigation_lock:
         return
+    processing_navigation_lock.add(user_id)
 
-    create_tracked_task(check_premium_status_and_notify(client, user_id))
+    try:
+        # Ensure user is a member of required channels
+        if not await _ensure_membership_and_rate(
+            client, user_id, chat_id, callback_query=callback_query, check_rate=False
+        ):
+            return
 
-    # Check for rate limiting
-    if await is_rate_limited(user_id):
-        await handle_error(client, message, FloodWait(10))
-        logger.warning(f"User {user_id} hit rate limit in get_video.")
-        return
+        # Check for rate limiting
+        if await is_rate_limited(user_id):
+            await handle_error(client, message, FloodWait(10))
+            logger.warning(f"User {user_id} hit rate limit in get_video.")
+            return
 
-    wait_msg = await message.reply("Just a moment...")
+        # Fetch a random video
+        if not await check_gate_requirement(
+            "on_daily_limit_hit", client, user_id, chat_id,
+            free_limit=get_cfg_int("GETVIDEO_MIN_ACCESS_LIMIT", 2)
+        ):
+            await delete_current_active_menu(client, user_id)
+            return
 
-    # Fetch a random video
-    if not has_free_video_access(user_id, limit=2):
-        await wait_msg.delete()
-        await send_access_limit_reached_message(client, user_id)
-        return
+        active_menu = active_video_message.get(user_id)
+        existing_msg_id = active_menu.get('message_id') if active_menu else None
+        wait_msg = None
+        if not existing_msg_id:
+            wait_msg = await client.send_message(chat_id, "Just a moment...")
 
-    video = get_random_video()
+        video = get_random_video()
 
-    await wait_msg.delete()
+        if wait_msg:
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
 
-    if not video:
-        await message.reply("😔 No videos available at the moment. Please ask an admin to add some! 🛠️")
-        logger.warning(f"No videos found in database for user {user_id} on Get Video.")
-        return
+        if not video:
+            await client.send_message(chat_id, "😔 No videos available at the moment. Please ask an admin to add some! 🛠️")
+            logger.warning(f"No videos found in database for user {user_id} on Get Video.")
+            return
 
-    # Send the video to the user
-    sent_success, sent_message_or_error = await send_and_replace_message(
-        client,
-        chat_id,
-        message_id_to_edit_or_delete=message.id,
-        new_message_type="video",
-        video_data=video,
-        reply_markup=video_nav_keyboard(video['uuid'], "default (all)", user_id),
-        force_new_message=True
-    )
+        # Edit existing active video menu in-place when available; otherwise send a new one
+        sent_success, sent_message_or_error = await send_and_replace_message(
+            client,
+            chat_id,
+            message_id_to_edit_or_delete=existing_msg_id,
+            new_message_type="video",
+            video_data=video,
+            reply_markup=video_nav_keyboard(video['uuid'], "default (all)", user_id),
+            force_new_message=(existing_msg_id is None)
+        )
 
-    if sent_success:
-        mark_free_video_used(user_id)
-        # Initialize history for "default (all)" category navigation
-        user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
-        save_history(user_id, video['uuid'], "default (all)")
-    else:
-        # Attempt to notify user of the failure
-        try:
-            await message.reply(sent_message_or_error)
-        except RPCError as e:
-            logger.error(f"Could not reply to original message after send_and_replace_message failed: {e}")
+        if sent_success:
+            record_gate_consumption("on_daily_limit_hit", user_id)
+            # Initialize history for "default (all)" category navigation
+            user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
+            save_history(user_id, video['uuid'], "default (all)")
+        else:
             await client.send_message(chat_id, sent_message_or_error)
-        logger.error(f"User {user_id} failed to send default video: {sent_message_or_error}")
+            logger.error(f"User {user_id} failed to send default video: {sent_message_or_error}")
+    finally:
+        if user_id in processing_navigation_lock:
+            processing_navigation_lock.remove(user_id)
 
 @bot.on_callback_query(filters.regex(r"^cat_(.+)$"))
 async def select_category(client: Client, callback_query: CallbackQuery):
@@ -2921,16 +4566,18 @@ async def select_category(client: Client, callback_query: CallbackQuery):
     category_name = b64_to_str(callback_query.data[4:])
     logger.info(f"User {user_id} selected category: {category_name}.")
 
-    if category_name != "default (all)" and not is_premium_user(user_id):
-        await callback_query.answer("🔴 Red Token Required! 🔴", show_alert=True)
-        await client.send_message(
-            chat_id,
-            "⚠️ <b>Red Token Required</b> ⚠️\n\n"
-            "To watch videos in categories other than <b>default (all)</b>, you need a <b>Red Token</b>. 🔴\n\n"
-            "Get a Red Token now to instantly unlock unlimited category selection, direct downloads, and ad-free spicy content! 🚀",
-            reply_markup=buy_token_keyboard()
-        )
-        return
+    used_weekly_cat_quota = False
+    if category_name != "default (all)":
+        cat_policy = get_gate_policy("on_category_click")
+        free_cat_limit = get_cfg_int("FREE_CAT_CHANGES_PER_WEEK", 0)
+        if cat_policy.get("requirement") != "free" and not user_can_access_video(user_id) and has_weekly_free_quota(user_id, "weekly_cat_changes", free_cat_limit):
+            used_weekly_cat_quota = True
+        elif not await check_gate_requirement(
+            "on_category_click", client, user_id, chat_id,
+            callback_query=callback_query, message_obj=callback_query.message,
+            extra_ctx={"category": html.escape(category_name)}
+        ):
+            return
 
     if not await check_membership(client, user_id):
         await callback_query.answer("You must join our channel first!", show_alert=True)
@@ -2939,9 +4586,11 @@ async def select_category(client: Client, callback_query: CallbackQuery):
 
     create_tracked_task(check_premium_status_and_notify(client, user_id))
 
-    if not has_free_video_access(user_id, limit=1):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        free_limit=get_cfg_int("CATEGORY_MIN_ACCESS_LIMIT", 1)
+    ):
         return
 
     if await is_rate_limited(user_id):
@@ -2952,7 +4601,7 @@ async def select_category(client: Client, callback_query: CallbackQuery):
     current_active_tracked_message = active_video_message.get(user_id)
     if current_active_tracked_message and \
        current_active_tracked_message.get('message_id') == callback_query.message.id and \
-       datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
+       datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=get_cfg_int("MENU_EXPIRY_MINUTES", 10)):
 
         logger.warning(f"User {user_id} tried to select category but menu expired. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
         await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
@@ -3030,7 +4679,12 @@ async def select_category(client: Client, callback_query: CallbackQuery):
     )
 
     if sent_success:
-        mark_free_video_used(user_id)
+        if category_name != "default (all)":
+            if used_weekly_cat_quota:
+                consume_weekly_free_quota(user_id, "weekly_cat_changes")
+            else:
+                record_gate_consumption("on_category_click", user_id)
+        record_gate_consumption("on_daily_limit_hit", user_id)
         if category_name == "default (all)":
             user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
         else:
@@ -3145,7 +4799,8 @@ async def admin_final_approve_callback(client: Client, callback_query: CallbackQ
             sent_video = await client.send_video(
                 chat_id=DATA_CHANNEL_ID,
                 video=upload_data['file_id'],
-                caption=caption_to_use
+                caption=caption_to_use,
+                supports_streaming=True
             )
 
         # Get next sequence number
@@ -3222,39 +4877,39 @@ async def admin_final_approve_callback(client: Client, callback_query: CallbackQ
 
         # 5. Notify User
         try:
-            video_share_link = f"https://t.me/{config.BOT_USERNAME[1:]}?start=video_{video_uuid}_{upload_data['user_id']}"
+            video_share_link = f"https://t.me/{get_bot_username_clean()}?start=video_{video_uuid}_{upload_data['user_id']}"
             reward_text = ""
             goal_reached_header = ""
             if token_threshold_met and reward_duration_hours > 0:
-                goal_reached_header = "🎯 **Goal Reached! Special Reward Unlocked!** 🎊\n\n"
-                reward_text = f"Reward: **{reward_duration_hours} hours** of general access token added to your bank! 🎁\n"
+                goal_reached_header = "🎯 <b>Goal Reached! Special Reward Unlocked!</b> 🎊\n\n"
+                reward_text = f"Reward: <b>{reward_duration_hours} hours</b> of general access token added to your bank! 🎁\n"
             elif not token_threshold_met:
                 more_needed = min_req - (approved_count % min_req)
-                reward_text = f"Progress: **{approved_count}** total approvals. Need **{more_needed} more** videos approved to get your next reward! 🚀\n"
+                reward_text = f"Progress: <b>{approved_count}</b> total approvals. Need <b>{more_needed} more</b> videos approved to get your next reward! 🚀\n"
             elif UPLOAD_CONFIG.get('milestones_enabled'):
-                reward_text = f"Progress: **{approved_count}** total approvals. Keep going to reach the next milestone! 🚀\n"
+                reward_text = f"Progress: <b>{approved_count}</b> total approvals. Keep going to reach the next milestone! 🚀\n"
 
-            approval_message = (
-                f"{goal_reached_header}"
-                f"🎉 **Good News! Your video has been approved!**\n\n"
-                f"Category: `{category}`\n"
-                f"{reward_text}\n"
-                f"🔗 **Your Video Link:**\n`{video_share_link}`\n\n"
-                f"💡 You can earn more by refferaling user with this link! 🤝\n\n"
-                "Thank you for contributing to the community! ❤️"
+            approval_message, approval_kb = await get_message(
+                "upload_approved",
+                goal_header=goal_reached_header,
+                category=html.escape(str(category)),
+                reward_text=reward_text,
+                video_share_link=html.escape(video_share_link),
             )
 
             try:
                 await client.send_message(
                     upload_data['user_id'],
                     approval_message,
+                    reply_markup=approval_kb,
                     reply_to_message_id=upload_data.get('message_id_in_user_chat')
                 )
             except RPCError:
                 # Fallback to direct send if user deleted original message / reply_to fails
                 await client.send_message(
                     upload_data['user_id'],
-                    approval_message
+                    approval_message,
+                    reply_markup=approval_kb
                 )
 
             # Update original confirmation message
@@ -3336,22 +4991,20 @@ async def admin_final_reject_callback(client: Client, callback_query: CallbackQu
 
     # 3. Notify User
     try:
-        rejection_message = (
-            f"❌ **Your video contribution was not approved.**\n\n"
-            f"Reason: `{reason}`\n"
-            "Feel free to contribute other high-quality videos! ✨"
-        )
+        rejection_message, rejection_kb = await get_message("upload_rejected", reason=html.escape(str(reason)))
         try:
             await client.send_message(
                 upload_data['user_id'],
                 rejection_message,
+                reply_markup=rejection_kb,
                 reply_to_message_id=upload_data.get('message_id_in_user_chat')
             )
         except RPCError:
             # Fallback to direct send if user deleted original message / reply_to fails
             await client.send_message(
                 upload_data['user_id'],
-                rejection_message
+                rejection_message,
+                reply_markup=rejection_kb
             )
 
         if upload_data.get('confirmation_message_id'):
@@ -3396,37 +5049,26 @@ async def view_saved_category_callback(client: Client, callback_query: CallbackQ
     selected_category = b64_to_str(callback_query.data[15:])
     logger.info(f"User {user_id} selected saved category: {selected_category}.")
 
-    if not await check_membership(client, user_id):
-        await callback_query.answer("You must join our channel first!", show_alert=True)
-        await send_force_subscribe_message(client, user_id)
+    if not await _ensure_membership_and_rate(
+        client, user_id, chat_id, callback_query=callback_query,
+        fsub_alert="You must join our channel first!", check_rate=False
+    ):
         return
 
-    create_tracked_task(check_premium_status_and_notify(client, user_id))
-
-    if not has_free_video_access(user_id, limit=1):
-        await callback_query.answer("You need an access token to view saved videos! 🧐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_saved_videos_click", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        free_limit=1
+    ):
         return
 
-    if await is_rate_limited(user_id):
-        await callback_query.answer("⚠️ Browse too quickly. Wait 1 min. ⏳", show_alert=True)
-        logger.warning(f"User {user_id} hit rate limit in view_saved_category_callback.")
+    if not await _ensure_membership_and_rate(
+        client, user_id, chat_id, callback_query=callback_query,
+        rate_msg="⚠️ Browse too quickly. Wait 1 min. ⏳", notify_premium=False
+    ):
         return
 
-    # Check for menu expiry
-    current_active_tracked_message = active_video_message.get(user_id)
-    if current_active_tracked_message and \
-       current_active_tracked_message.get('message_id') == callback_query.message.id and \
-       datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
-
-        logger.warning(f"User {user_id} tried to select saved category but menu expired.")
-        await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
-        try:
-            await client.delete_messages(chat_id, callback_query.message.id)
-        except MessageIdInvalid:
-            pass
-        clear_active_video_message(user_id)
-        await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
+    if not await _check_active_menu_state(client, user_id, callback_query, check_outdated=False):
         return
 
     user_doc = users_collection.find_one({'user_id': user_id})
@@ -3488,7 +5130,7 @@ async def view_saved_category_callback(client: Client, callback_query: CallbackQ
     )
 
     if sent_success:
-        mark_free_video_used(user_id)
+        record_gate_consumption("on_saved_videos_click", user_id)
         user_session_history[user_id] = {'category': selected_category, 'videos': [video_to_display['uuid']], 'position': 0, 'is_get_video': False, 'is_saved': True}
         save_history(user_id, video_to_display['uuid'], selected_category)
         await callback_query.answer()
@@ -3498,53 +5140,50 @@ async def view_saved_category_callback(client: Client, callback_query: CallbackQ
         clear_active_video_message(user_id)
 
 
-@bot.on_callback_query(filters.regex(r"^(dislike|like)\|(.+)\|"))
-async def interaction_callback(client: Client, callback_query: CallbackQuery):
-    """Handles 'Like' and 'Dislike' video callbacks in-place by adjusting rating."""
+async def _handle_video_reaction(
+    client: Client,
+    callback_query: CallbackQuery,
+    video_uuid: str,
+    category_override: str | None,
+    is_saved: bool,
+    is_like: bool,
+):
+    """Shared handler for Like/Dislike inline reactions across category and default menus."""
     user_id = callback_query.from_user.id
-    parts = callback_query.data.split('|')
-    video_uuid = parts[1]
-
-    if not has_free_video_access(user_id, current_video_uuid=video_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, callback_query.message.chat.id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=video_uuid
+    ):
         return
 
-    is_like = callback_query.data.startswith("like")
     popup = "You liked this video! ❤️" if is_like else "You disliked this video! 💔"
     try:
-        # Save rating to DB
         users_collection.update_one(
             {'user_id': user_id},
             {'$set': {f'ratings.{video_uuid}': "like" if is_like else "dislike"}},
             upsert=True
         )
-
         await callback_query.answer(popup, show_alert=False)
 
         video_data = get_video_by_uuid(video_uuid)
         if not video_data:
             return
 
-        is_saved_from_markup = False
-        if len(parts) >= 4:
-            is_saved_from_markup = bool(int(parts[3]))
-
+        category = category_override if category_override is not None else video_data.get('category')
         _, current_position, total_videos = get_video_and_position(
-            video_uuid, video_data.get('category'), is_saved_from_markup, user_id
+            video_uuid, category, is_saved, user_id
         )
 
-        fake_ratio = get_user_adjusted_fake_ratio(user_id, video_uuid)
-        custom_caption = video_data.get('custom_caption')
-        category_name = video_data.get('category') or 'Default'
-
-        # Since it is a category-specific video in the get video menu, format it with the rating
-        new_caption = (
-            f"🎬 <b>Now Playing: {html.escape(category_name)} Collection</b>\n"
-            f"📦 <code>#{current_position}/{total_videos}</code> • ❤️ <code>{fake_ratio}% liked</code>\n"
+        new_caption = await build_video_caption(
+            chat_id=callback_query.message.chat.id,
+            video_data=video_data,
+            current_position=current_position,
+            total_videos=total_videos,
+            is_batch=False,
+            is_saved=is_saved,
+            is_shared=False,
         )
-        if custom_caption:
-            new_caption += f"📝 <i>{html.escape(custom_caption)}</i>\n"
 
         await client.edit_message_caption(
             chat_id=callback_query.message.chat.id,
@@ -3556,8 +5195,86 @@ async def interaction_callback(client: Client, callback_query: CallbackQuery):
     except StopPropagation:
         raise
     except Exception as e:
-        logger.error(f"User {user_id} failed in interaction_callback: {e}", exc_info=True)
+        logger.error(f"User {user_id} failed in video reaction handler: {e}", exc_info=True)
         await callback_query.answer("❌ Failed to register reaction.", show_alert=True)
+
+
+@bot.on_callback_query(filters.regex(r"^(dislike|like)\|(.+)\|"))
+async def interaction_callback(client: Client, callback_query: CallbackQuery):
+    """Handles 'Like' and 'Dislike' video callbacks in-place by adjusting rating."""
+    parts = callback_query.data.split('|')
+    is_saved = bool(int(parts[3])) if len(parts) >= 4 else False
+    await _handle_video_reaction(
+        client, callback_query, parts[1],
+        category_override=None, is_saved=is_saved,
+        is_like=callback_query.data.startswith("like")
+    )
+
+async def _check_nav_gate(
+    client: Client,
+    user_id: int,
+    chat_id: int,
+    callback_query: CallbackQuery,
+    is_next: bool,
+    current_uuid: str,
+    session: dict | None,
+) -> bool:
+    """Shared daily/access gate check for Next and Previous video navigation."""
+    limit = get_cfg_int("GETVIDEO_MIN_ACCESS_LIMIT", 2) if session and session.get('is_get_video') else get_cfg_int("CATEGORY_MIN_ACCESS_LIMIT", 1)
+    if is_next:
+        return await check_gate_requirement(
+            "on_daily_limit_hit", client, user_id, chat_id,
+            callback_query=callback_query, message_obj=callback_query.message,
+            free_limit=limit
+        )
+    is_within_session = session and session['position'] > 0
+    if is_within_session:
+        return True
+    return await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        free_limit=limit, current_video_uuid=current_uuid
+    )
+
+
+async def _send_and_record_nav_video(
+    client: Client,
+    chat_id: int,
+    callback_query: CallbackQuery,
+    user_id: int,
+    video: dict,
+    category: str,
+    is_next: bool,
+    session: dict | None,
+    is_saved: bool = False,
+) -> bool:
+    """Send/replace the navigated video message and record gate + session history."""
+    sent_success, _ = await send_and_replace_message(
+        client,
+        chat_id,
+        message_id_to_edit_or_delete=callback_query.message.id,
+        new_message_type="video",
+        video_data=video,
+        reply_markup=video_nav_keyboard(video['uuid'], category, user_id, is_saved=is_saved),
+        force_new_message=False
+    )
+    if sent_success:
+        if is_next:
+            record_gate_consumption("on_daily_limit_hit", user_id)
+            if session:
+                if video['uuid'] not in session['videos']:
+                    session['videos'].append(video['uuid'])
+                session['position'] = session['videos'].index(video['uuid'])
+        elif session:
+            try:
+                session['position'] = session['videos'].index(video['uuid'])
+            except ValueError:
+                pass
+        save_history(user_id, video['uuid'], category)
+        await callback_query.answer()
+        return True
+    return False
+
 
 @bot.on_callback_query(filters.regex(r"^(next|prev)\|(.+)\|")) # Updated regex to capture is_saved flag
 async def navigate_video(client: Client, callback_query: CallbackQuery):
@@ -3596,28 +5313,15 @@ async def navigate_video(client: Client, callback_query: CallbackQuery):
 
         logger.info(f"User {user_id} requested {action} video in category '{category}', is_saved: {is_saved}.")
 
-        if not await check_membership(client, user_id):
-            await send_force_subscribe_message(client, user_id)
+        if not await _ensure_membership_and_rate(
+            client, user_id, chat_id, callback_query=callback_query, check_rate=False
+        ):
             return
-
-        create_tracked_task(check_premium_status_and_notify(client, user_id))
 
         # Determine the applicable limit
         session = user_session_history.get(user_id)
-        limit = 2 if session and session.get('is_get_video') else 1
-
-        if action == "next":
-            if not has_free_video_access(user_id, limit=limit):
-                await callback_query.answer("Human verification required! 🔐", show_alert=True)
-                await send_token_earning_options(client, callback_query.message)
-                return
-        elif action == "prev":
-            # Allow previous if it's within session history or if they have access for a new one
-            is_within_session = session and session['position'] > 0
-            if not is_within_session and not has_free_video_access(user_id, limit=limit, current_video_uuid=current_uuid):
-                 await callback_query.answer("Human verification required! 🔐", show_alert=True)
-                 await send_token_earning_options(client, callback_query.message)
-                 return
+        if not await _check_nav_gate(client, user_id, chat_id, callback_query, action == "next", current_uuid, session):
+            return
 
         try:
             if await is_rate_limited(user_id):
@@ -3625,39 +5329,15 @@ async def navigate_video(client: Client, callback_query: CallbackQuery):
                 logger.warning(f"User {user_id} hit rate limit in navigate_video.")
                 return
 
-            current_active_tracked_message = active_video_message.get(user_id)
-            if current_active_tracked_message and \
-               current_active_tracked_message.get('message_id') == callback_query.message.id and \
-               datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
-
-                logger.warning(f"User {user_id} tried to navigate but menu expired.")
-                await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
-                try:
-                    await client.delete_messages(chat_id, callback_query.message.id)
-                except MessageIdInvalid:
-                    pass
-                except Exception as e:
-                    logger.warning(f"Failed to delete expired menu message for user {user_id}: {e}")
-                clear_active_video_message(user_id)
-                await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
-                return
-
-            # If the user clicks an old button, just answer and return. The active message logic will handle it.
-            if current_active_tracked_message and current_active_tracked_message.get('message_id') != callback_query.message.id:
-                logger.warning(f"User {user_id} clicked old menu button. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
-                await callback_query.answer("This menu is outdated. Please use the latest one. 🔄", show_alert=True)
-                # No need to delete message here, it will be handled by cleanup_expired_menus or next send_and_replace_message
+            if not await _check_active_menu_state(client, user_id, callback_query, delete_on_outdated=False):
                 return
 
             # --- MODIFICATION: Check for last video ---
             if action == "next":
                 _, current_pos, total_videos = get_video_and_position(current_uuid, category, is_saved, user_id)
                 if total_videos > 0 and current_pos >= total_videos:
-                    await callback_query.answer(
-                        "✨ You've watched all the videos from this menu! ✨\n\n"
-                        "To watch more videos like this, click 'Watch More'.",
-                        show_alert=True
-                    )
+                    popup_text, _ = await get_message("end_of_list_popup")
+                    await callback_query.answer(popup_text[:200], show_alert=True)
                     return
             # --- END MODIFICATION ---
 
@@ -3694,36 +5374,13 @@ async def navigate_video(client: Client, callback_query: CallbackQuery):
                         return
 
             # Call send_and_replace_message. It will handle broken videos and recursive retries.
-            sent_success, sent_message_or_error = await send_and_replace_message(
-                client,
-                chat_id,
-                message_id_to_edit_or_delete=callback_query.message.id,
-                new_message_type="video",
-                video_data=video,
-                reply_markup=video_nav_keyboard(video['uuid'], category, user_id, is_saved=is_saved),
-                force_new_message=False # Try to edit the existing message
-            )
-
-            if sent_success:
-                if action == "next":
-                    mark_free_video_used(user_id)
-                    # Update session history
-                    if session:
-                        if video['uuid'] not in session['videos']:
-                            session['videos'].append(video['uuid'])
-                        session['position'] = session['videos'].index(video['uuid'])
-                else: # prev
-                    if session:
-                        try:
-                            session['position'] = session['videos'].index(video['uuid'])
-                        except ValueError:
-                            pass
-
-                save_history(user_id, video['uuid'], category)
+            if await _send_and_record_nav_video(
+                client, chat_id, callback_query, user_id, video, category,
+                is_next=(action == "next"), session=session, is_saved=is_saved
+            ):
                 logger.info(f"User {user_id} navigated to {action} video {video['uuid']} in category {category}.")
-                await callback_query.answer()
             else:
-                logger.error(f"User {user_id} failed to send {action} video: {sent_message_or_error}. Clearing active video message.")
+                logger.error(f"User {user_id} failed to send {action} video. Clearing active video message.")
                 await callback_query.answer(f"❌ Failed to load {action} video. Please try again. 😥", show_alert=True)
                 clear_active_video_message(user_id)
         except Exception as e:
@@ -3741,57 +5398,12 @@ async def navigate_video(client: Client, callback_query: CallbackQuery):
 @bot.on_callback_query(filters.regex(r"^(dislike_default|like_default)\|(.+)$"))
 async def interaction_default_callback(client: Client, callback_query: CallbackQuery):
     """Handles 'Like' and 'Dislike' for default category in-place by adjusting rating."""
-    user_id = callback_query.from_user.id
     video_uuid = callback_query.data.split('|')[1]
-
-    if not has_free_video_access(user_id, current_video_uuid=video_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
-        return
-
-    is_like = callback_query.data.startswith("like_default")
-    popup = "You liked this video! ❤️" if is_like else "You disliked this video! 💔"
-    try:
-        # Save rating to DB
-        users_collection.update_one(
-            {'user_id': user_id},
-            {'$set': {f'ratings.{video_uuid}': "like" if is_like else "dislike"}},
-            upsert=True
-        )
-
-        await callback_query.answer(popup, show_alert=False)
-
-        video_data = get_video_by_uuid(video_uuid)
-        if not video_data:
-            return
-
-        _, current_position, total_videos = get_video_and_position(
-            video_uuid, "default (all)", False, user_id
-        )
-
-        fake_ratio = get_user_adjusted_fake_ratio(user_id, video_uuid)
-        custom_caption = video_data.get('custom_caption')
-        category_name = video_data.get('category') or 'Default'
-
-        new_caption = (
-            f"🎬 <b>Now Playing: {html.escape(category_name)} Collection</b>\n"
-            f"📦 <code>#{current_position}/{total_videos}</code> • ❤️ <code>{fake_ratio}% liked</code>\n"
-        )
-        if custom_caption:
-            new_caption += f"📝 <i>{html.escape(custom_caption)}</i>\n"
-
-        await client.edit_message_caption(
-            chat_id=callback_query.message.chat.id,
-            message_id=callback_query.message.id,
-            caption=new_caption,
-            reply_markup=callback_query.message.reply_markup
-        )
-        raise StopPropagation
-    except StopPropagation:
-        raise
-    except Exception as e:
-        logger.error(f"User {user_id} failed in interaction_default_callback: {e}", exc_info=True)
-        await callback_query.answer("❌ Failed to register reaction.", show_alert=True)
+    await _handle_video_reaction(
+        client, callback_query, video_uuid,
+        category_override="default (all)", is_saved=False,
+        is_like=callback_query.data.startswith("like_default")
+    )
 
 @bot.on_callback_query(filters.regex(r"^(next_default|prev_default)\|(.+)$"))
 async def navigate_default_category(client: Client, callback_query: CallbackQuery):
@@ -3808,23 +5420,14 @@ async def navigate_default_category(client: Client, callback_query: CallbackQuer
         chat_id = callback_query.message.chat.id
         logger.info(f"User {user_id} requested {action} in 'default (all)' category.")
 
-        if not await check_membership(client, user_id):
-            await send_force_subscribe_message(client, user_id)
+        if not await _ensure_membership_and_rate(
+            client, user_id, chat_id, callback_query=callback_query, check_rate=False, notify_premium=False
+        ):
             return
 
         session = user_session_history.get(user_id)
-        limit = 2 if session and session.get('is_get_video') else 1
-
-        if action == "next_default":
-            if not has_free_video_access(user_id, limit=limit):
-                await callback_query.answer("Human verification required! 🔐", show_alert=True)
-                await send_token_earning_options(client, callback_query.message)
-                return
-        elif action == "prev_default":
-             if not has_free_video_access(user_id, current_video_uuid=current_uuid):
-                await callback_query.answer("Human verification required! 🔐", show_alert=True)
-                await send_token_earning_options(client, callback_query.message)
-                return
+        if not await _check_nav_gate(client, user_id, chat_id, callback_query, action == "next_default", current_uuid, session):
+            return
         if not session:
             await callback_query.answer("Your session has expired. Please select the category again.", show_alert=True)
             return
@@ -3860,16 +5463,11 @@ async def navigate_default_category(client: Client, callback_query: CallbackQuer
             await callback_query.answer("The next video is unavailable.", show_alert=True)
             return
 
-        sent_success, _ = await send_and_replace_message(
-            client, chat_id, callback_query.message.id, "video", video_data=video,
-            reply_markup=video_nav_keyboard(video['uuid'], "default (all)", user_id),
-            force_new_message=False
-        )
-        if sent_success:
-            if action == "next_default":
-                 mark_free_video_used(user_id)
-            save_history(user_id, video['uuid'], "default (all)")
-        await callback_query.answer()
+        if not await _send_and_record_nav_video(
+            client, chat_id, callback_query, user_id, video, "default (all)",
+            is_next=(action == "next_default"), session=None, is_saved=False
+        ):
+            await callback_query.answer()
 
     except Exception as e:
         logger.error(f"Error in navigate_default_category for user {user_id}: {e}", exc_info=True)
@@ -3891,19 +5489,24 @@ async def navigate_batch_video(client: Client, callback_query: CallbackQuery):
     session = user_session_history.get(user_id)
     is_prev = action == "prev_batch"
 
-    # For batches, "Next" is strictly gated for free users (limit=0).
-    if action == "next_batch" and not has_free_video_access(user_id, limit=0):
-         await callback_query.answer("Human verification required! 🔐", show_alert=True)
-         await send_token_earning_options(client, callback_query.message)
-         return
+    # For batches, "Next" passes through the configurable on_batch_next_click gate.
+    if action == "next_batch":
+        if not await check_gate_requirement(
+            "on_batch_next_click", client, user_id, callback_query.message.chat.id,
+            callback_query=callback_query, message_obj=callback_query.message,
+            free_limit=None
+        ):
+            return
 
     # Allow "Previous" if it's within session history
-    if is_prev and not has_free_video_access(user_id, current_video_uuid=current_uuid):
-         is_within_session = session and session.get('batch_id') == batch_id and current_index > 0
-         if not is_within_session:
-             await callback_query.answer("Human verification required! 🔐", show_alert=True)
-             await send_token_earning_options(client, callback_query.message)
-             return
+    if is_prev:
+        is_within_session = session and session.get('batch_id') == batch_id and current_index > 0
+        if not is_within_session and not await check_gate_requirement(
+            "on_batch_next_click", client, user_id, callback_query.message.chat.id,
+            callback_query=callback_query, message_obj=callback_query.message,
+            free_limit=None, current_video_uuid=current_uuid
+        ):
+            return
 
     if user_id in processing_navigation_lock:
         await callback_query.answer("don't spam again", show_alert=True)
@@ -3935,11 +5538,8 @@ async def navigate_batch_video(client: Client, callback_query: CallbackQuery):
 
         # --- MODIFICATION: Check for last video ---
         if action == "next_batch" and current_index >= total_videos - 1:
-            await callback_query.answer(
-                "✨ You've watched all the videos from this menu! ✨\n\n"
-                "To watch more videos like this, click 'Watch More'.",
-                show_alert=True
-            )
+            popup_text, _ = await get_message("end_of_list_popup")
+            await callback_query.answer(popup_text[:200], show_alert=True)
             return
         # --- END MODIFICATION ---
 
@@ -3953,9 +5553,19 @@ async def navigate_batch_video(client: Client, callback_query: CallbackQuery):
         next_video_uuid = video_uuids[new_index]
         video = get_video_by_uuid(next_video_uuid)
 
+        # Loop through available videos in batch if target video is unavailable
+        attempts = 0
+        while not video and attempts < total_videos:
+            attempts += 1
+            if action == "next_batch":
+                new_index = (new_index + 1) % total_videos
+            else:
+                new_index = (new_index - 1 + total_videos) % total_videos
+            next_video_uuid = video_uuids[new_index]
+            video = get_video_by_uuid(next_video_uuid)
+
         if not video:
-            await callback_query.answer("The next video in this batch is unavailable.", show_alert=True)
-            # In a more robust system, you might skip to the next available one.
+            await callback_query.answer("None of the videos in this collection are currently available.", show_alert=True)
             return
 
         sent_success, _ = await send_and_replace_message(
@@ -3964,6 +5574,8 @@ async def navigate_batch_video(client: Client, callback_query: CallbackQuery):
             force_new_message=False, is_batch=True, batch_id=batch_id, batch_index=new_index
         )
         if sent_success:
+            if action == "next_batch":
+                record_gate_consumption("on_batch_next_click", user_id)
             if session and session.get('batch_id') == batch_id:
                 if video['uuid'] not in session['videos']:
                     session['videos'].append(video['uuid'])
@@ -3988,44 +5600,20 @@ async def change_category(client: Client, callback_query: CallbackQuery):
     active_menu = active_video_message.get(user_id)
     current_uuid = active_menu.get('video_uuid') if active_menu else None
 
-    if not has_free_video_access(user_id, current_video_uuid=current_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=current_uuid
+    ):
         return
 
-    if not await check_membership(client, user_id):
-        await send_force_subscribe_message(client, user_id)
+    if not await _ensure_membership_and_rate(
+        client, user_id, chat_id, callback_query=callback_query, check_rate=False
+    ):
         return
-
-    create_tracked_task(check_premium_status_and_notify(client, user_id))
 
     try:
-        current_active_tracked_message = active_video_message.get(user_id)
-        if current_active_tracked_message and \
-           current_active_tracked_message.get('message_id') == callback_query.message.id and \
-           datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
-
-            logger.warning(f"User {user_id} tried to change category but menu expired. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
-            await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
-            try:
-                await client.delete_messages(callback_query.message.chat.id, callback_query.message.id)
-            except MessageIdInvalid:
-                pass
-            except Exception as e:
-                logger.warning(f"Failed to delete expired menu message for user {user_id}: {e}")
-            clear_active_video_message(user_id)
-            await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
-            return
-
-        if current_active_tracked_message and current_active_tracked_message.get('message_id') != callback_query.message.id:
-            logger.warning(f"User {user_id} clicked old menu button. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
-            await callback_query.answer("This menu is outdated. Please use the latest one. 🔄", show_alert=True)
-            try:
-                await client.delete_messages(chat_id, callback_query.message.id)
-            except MessageIdInvalid:
-                pass
-            except Exception as e:
-                logger.warning(f"Failed to delete outdated menu message for user {user_id}: {e}")
+        if not await _check_active_menu_state(client, user_id, callback_query):
             return
 
         try:
@@ -4056,7 +5644,7 @@ async def change_category(client: Client, callback_query: CallbackQuery):
         logger.error(f"User {user_id} failed to send change category menu: {e}", exc_info=True)
         await callback_query.answer("❌ Something went wrong. Please try again. 🤷‍♀️", show_alert=True)
 
-@bot.on_message(filters.regex("^👤 Profile$") & filters.private)
+@bot.on_message(_match_main_kb_label(1) & filters.private)
 async def profile_btn(client: Client, message: Message):
     """Handles 'Profile' button click."""
     user_id = message.from_user.id
@@ -4090,9 +5678,10 @@ async def refer_and_earn_inline_callback(client: Client, callback_query: Callbac
             logger.warning(f"User {user_id} hit rate limit in refer_and_earn_inline_callback.")
             return
 
-        ref_link = f"https://t.me/{config.BOT_USERNAME[1:]}?start=ref_{user_id}"
+        ref_link = f"https://t.me/{get_bot_username_clean()}?start=ref_{user_id}"
+        ref_bonus = get_cfg_int("REFERRAL_BONUS", 1)
         await callback_query.message.reply(
-            f"🔗 <b>Share & Earn!</b>\nWhen a new user joins through this link, you'll receive {config.REFERRAL_BONUS} token. It's a win-win! 🎉\n\n<code>{html.escape(ref_link)}</code>\n\nShare this link to new users only to get the token! 📢",
+            f"🔗 <b>Share &amp; Earn!</b>\nWhen a new user joins through this link, you'll receive {ref_bonus} token. It's a win-win! 🎉\n\n<code>{html.escape(ref_link)}</code>\n\nShare this link to new users only to get the token! 📢",
             quote=True,
             disable_web_page_preview=True
         )
@@ -4115,50 +5704,37 @@ async def send_token_earning_options(client: Client, message: Message, is_pendin
 
     wait_msg = None
     try:
-        wait_msg = await message.reply("⏳ Preparing your options, please wait...")
+        wait_msg = await client.send_message(user_id, "⏳ Preparing your options, please wait...")
         create_tracked_task(check_premium_status_and_notify(client, user_id))
 
         if await is_rate_limited(user_id):
-            await message.reply_text("⚠️ You're requesting token options too quickly. Please wait a minute and try again. ⏳")
+            await client.send_message(user_id, "⚠️ You're requesting token options too quickly. Please wait a minute and try again. ⏳")
             logger.warning(f"User {user_id} hit rate limit in send_token_earning_options.")
             if wait_msg: await wait_msg.delete()
             return
 
         ad_code = str_to_b64(f"{user_id}:{get_current_time()}")
         shortener_logs_collection.insert_one({'ad_code': ad_code, 'user_id': user_id, 'created_at': datetime.now(timezone.utc)})
-        long_url = f"https://t.me/{config.BOT_USERNAME[1:]}?start=token_{ad_code}"
-        ad_url = await get_shortener_config_and_shorten_url(long_url) if not SHORTENER_DISABLED else ""
+        long_url = f"https://t.me/{get_bot_username_clean()}?start=token_{ad_code}"
+        shortener_off = get_cfg_bool("SHORTENER_DISABLED", False)
+        ad_url = await get_shortener_config_and_shorten_url(long_url) if not shortener_off else ""
 
-        if SHORTENER_DISABLED:
-            text = (
-                "✨ <b>Almost there! Just one quick step...</b>\n\n"
-                "Please verify you're human to instantly unlock the next video and keep watching! ❤️"
-            )
-            reply_markup = generate_token_earning_keyboard(ad_url, is_pending_content, user_id=user_id, remove_tutorial=True)
+        if shortener_off:
+            msg_key = "token_earning_shortener_off"
         elif is_pending_content:
-            text = (
-                "🔒 <b>Access Token Required!</b>\n\n"
-                "To continue watching the video you requested, please complete human verification or watch a quick ad.\n\n"
-                "👉 Once done, click the <b>🔄 Refresh Status</b> button below to instantly view your video! 🍿"
-            )
-            reply_markup = generate_token_earning_keyboard(ad_url, is_pending_content, user_id=user_id, remove_tutorial=True)
+            msg_key = "token_earning_pending"
         else:
-            text = (
-                "💡 Information \n\n"
-                " Here's how to get your token! 🚀 \n\n"
-                " Hey 💕 unlimited money hack, \n\n"
-                " Your Ads token is expired. Please refresh your token by clicking the button below and try again. 👇 \n\n"
-                " Token Timeout: 24 hours ⏰ \n\n"
-                " What is a token? \n\n"
-                " This is an ads token. If you pass 1 ad, you can use the bot for 24 hours after passing the ad. It's that simple! ✨ \n\n"
-                " ‼️ APPLE/IPHONE USERS: Copy the token link and open it in a Chrome browser for best experience. 🍎"
-            )
+            msg_key = "token_earning_info"
+        text, reply_markup = await get_message(msg_key, user_id=user_id, ad_url=ad_url)
+        if not reply_markup:
             reply_markup = generate_token_earning_keyboard(ad_url, is_pending_content, user_id=user_id, remove_tutorial=True)
 
-        await message.reply(
+        await _send_tracked_unlock_message(
+            client,
+            user_id,
+            user_id,
             text,
             reply_markup=reply_markup,
-            disable_web_page_preview=True
         )
         if wait_msg: await wait_msg.delete()
         logger.info(f"User {user_id}: Token earning options sent.")
@@ -4175,9 +5751,11 @@ async def share_callback(client: Client, callback_query: CallbackQuery):
     user_id = callback_query.from_user.id
     video_uuid = callback_query.data.split('_', 1)[1]
 
-    if not has_free_video_access(user_id, current_video_uuid=video_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, callback_query.message.chat.id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=video_uuid
+    ):
         return
 
     if not await check_membership(client, user_id):
@@ -4195,22 +5773,22 @@ async def share_callback(client: Client, callback_query: CallbackQuery):
             return
 
         share_payload = f"video_{video_uuid}_{user_id}"
-        share_link = f"https://t.me/{config.BOT_USERNAME[1:]}?start={share_payload}"
+        share_link = f"https://t.me/{get_bot_username_clean()}?start={share_payload}"
 
         await callback_query.answer("Share link generated below! 📤", show_alert=True)
         logger.info(f"User {user_id} requested share link for video {video_uuid}.")
 
         # Send improved share caption as a SEPARATE message so users can copy it
-        share_caption = (
-            "✨ <b>Share & Earn Rewards!</b> 🎁\n\n"
-            "Send this unique link to your friends or post it in groups! "
-            f"When a new user joins, you instantly get <b>{config.REFERRAL_BONUS} Red Token</b>! 🚀\n\n"
-            f"🔗 <code>{html.escape(share_link)}</code>"
+        share_caption, share_kb = await get_message(
+            "share_link_message",
+            referral_bonus=get_cfg_int("REFERRAL_BONUS", 1),
+            share_link=html.escape(share_link),
         )
 
         await client.send_message(
             chat_id=callback_query.message.chat.id,
-            text=share_caption
+            text=share_caption,
+            reply_markup=share_kb
         )
         logger.info(f"User {user_id}: Separate share link message sent.")
     except Exception as e:
@@ -4294,10 +5872,26 @@ async def age_yes_callback(client: Client, callback_query: CallbackQuery):
 @bot.on_callback_query(filters.regex(r"^age_no$"))
 async def age_no_callback(client: Client, callback_query: CallbackQuery):
     """User selected that they are under 18."""
-    await callback_query.message.edit_text(
-        "🚫 <b>Access Denied</b>\n\nThis bot is only for 18+ adults. Try again later."
-    )
+    denied_text, denied_kb = await get_message("age_denied")
+    await callback_query.message.edit_text(denied_text, reply_markup=denied_kb)
     await callback_query.answer("You must be 18+ to use this bot.", show_alert=True)
+
+@bot.on_callback_query(filters.regex(r"^age_retry$"))
+async def age_retry_callback(client: Client, callback_query: CallbackQuery):
+    """User wants to re-attempt age verification after selecting no."""
+    user_id = callback_query.from_user.id
+    user_doc = users_collection.find_one({'user_id': user_id})
+    pending_command = user_doc.get('pending_command') if user_doc else None
+
+    try:
+        await callback_query.message.delete()
+    except Exception:
+        pass
+
+    mock_msg = callback_query.message
+    mock_msg.text = f"/start {pending_command}" if pending_command else "/start"
+    mock_msg.from_user = callback_query.from_user
+    create_tracked_task(start_cmd(client, mock_msg))
 
 @bot.on_callback_query(filters.regex(r"^back_from_share\|(.+)$"))
 async def back_from_share_callback(client: Client, callback_query: CallbackQuery):
@@ -4342,38 +5936,17 @@ async def back_from_share_callback(client: Client, callback_query: CallbackQuery
         video_uuid, category_name, is_saved, user_id
     )
 
-    # Build back caption
-    fake_ratio = get_user_adjusted_fake_ratio(user_id, video_uuid)
-    custom_caption = video_data.get('custom_caption')
-    if custom_caption:
-        custom_caption = strip_hashtags(custom_caption)
-
-    # Rebuild caption text
-    if not is_batch and not is_saved:
-        new_caption = (
-            f"🎬 <b>Now Playing: {html.escape(category_name)} Collection</b>\n"
-            f"📦 <code>#{current_position}/{total_videos}</code> • ❤️ <code>{fake_ratio}% liked</code>\n"
-        )
-        if custom_caption:
-            new_caption += f"📝 <i>{html.escape(custom_caption)}</i>\n"
-    else:
-        if is_batch:
-            new_caption = (
-                f"🎬 <b>Batch Playlist</b>\n"
-                f"📦 <code>#{current_position}/{total_videos}</code>\n"
-            )
-        elif is_saved:
-            new_caption = (
-                f"🔖 <b>Saved Videos: {html.escape(category_name)} Collection</b>\n"
-                f"📦 <code>#{current_position}/{total_videos}</code>\n"
-            )
-        else:
-            new_caption = (
-                f"🔗 <b>Shared Video</b>\n"
-                f"🍿 <i>Enjoy your watch!</i>\n"
-            )
-        if custom_caption:
-            new_caption += f"📝 <i>{html.escape(custom_caption)}</i>\n"
+    # Build back caption via shared dynamic caption builder
+    new_caption = await build_video_caption(
+        chat_id=user_id,
+        video_data=video_data,
+        current_position=current_position,
+        total_videos=total_videos,
+        is_batch=is_batch,
+        is_saved=is_saved,
+        is_shared=(not is_batch and not is_saved and is_shared_link),
+        category_override=category_name,
+    )
 
     # Restore original navigation keyboard
     back_keyboard = video_nav_keyboard(
@@ -4392,8 +5965,9 @@ async def back_from_share_callback(client: Client, callback_query: CallbackQuery
     await callback_query.answer()
 
 async def auto_delete_download(client: Client, chat_id: int, video_message: Message, info_message: Message = None):
-    """Automatically deletes the downloaded video after 10 minutes and notifies the user."""
-    await asyncio.sleep(600)  # Wait 10 minutes
+    """Automatically deletes the downloaded video after configured delay and notifies the user."""
+    delay_sec = get_cfg_int("DOWNLOAD_AUTO_DELETE_SECONDS", 600)
+    await asyncio.sleep(delay_sec)
     try:
         msg_ids = [video_message.id]
         if info_message:
@@ -4402,13 +5976,29 @@ async def auto_delete_download(client: Client, chat_id: int, video_message: Mess
     except Exception as e:
         logger.warning(f"Failed to delete download messages in auto_delete_download: {e}")
     try:
-        await client.send_message(chat_id, "🗑️ **The downloaded video has been auto-deleted to protect content privacy.**")
+        prev = _user_autodelete_notice.get(chat_id)
+        new_count = (prev['count'] + 1) if prev else 1
+        if prev and prev.get('message_id'):
+            try:
+                await client.delete_messages(chat_id, prev['message_id'])
+            except Exception:
+                pass
+        notice_text, notice_kb = await get_message(
+            "download_autodelete_notice",
+            delete_minutes=max(1, round(delay_sec / 60)),
+            count=new_count,
+        )
+        if new_count > 1 and "{count}" not in get_msg_entry("download_autodelete_notice").get("text", ""):
+            notice_text = f"🗑️ <b>{new_count} downloaded videos have been auto-deleted to protect content privacy.</b>"
+        sent_notice = await client.send_message(chat_id, notice_text, reply_markup=notice_kb)
+        if sent_notice:
+            _user_autodelete_notice[chat_id] = {'message_id': sent_notice.id, 'count': new_count}
     except Exception as e:
         logger.warning(f"Failed to send deletion confirmation message: {e}")
 
 @bot.on_callback_query(filters.regex(r"^download_(.+)$"))
 async def download_video_callback(client: Client, callback_query: CallbackQuery):
-    """Handles 'Download' video callback for premium users with auto-delete after 10 minutes."""
+    """Handles 'Download' video callback gated by the configurable on_download_click policy."""
     user_id = callback_query.from_user.id
     video_uuid = callback_query.data.split('_', 1)[1]
     chat_id = callback_query.message.chat.id
@@ -4422,69 +6012,70 @@ async def download_video_callback(client: Client, callback_query: CallbackQuery)
     create_tracked_task(check_premium_status_and_notify(client, user_id))
 
     try:
-        if not is_premium_user(user_id):
-            logger.info(f"Non-premium user {user_id} attempted to download video {video_uuid}.")
-            await callback_query.answer("⚠️ Premium feature only! ✨", show_alert=True)
-            await client.send_message(
-                chat_id,
-                get_premium_only_text(),
-                reply_markup=buy_token_keyboard()
-            )
+        dl_policy = get_gate_policy("on_download_click")
+        free_dl_limit = get_cfg_int("FREE_DOWNLOADS_PER_WEEK", 0)
+        used_weekly_dl_quota = False
+        if dl_policy.get("requirement") != "free" and not user_can_access_video(user_id) and has_weekly_free_quota(user_id, "weekly_downloads", free_dl_limit):
+            used_weekly_dl_quota = True
+        elif not await check_gate_requirement(
+            "on_download_click", client, user_id, chat_id,
+            callback_query=callback_query, message_obj=callback_query.message
+        ):
+            logger.info(f"User {user_id} blocked by on_download_click gate for video {video_uuid}.")
             return
 
         video = get_video_by_uuid(video_uuid)
         if not video:
-            logger.warning(f"Premium user {user_id} requested download for non-existent video {video_uuid}.")
+            logger.warning(f"User {user_id} requested download for non-existent video {video_uuid}.")
             await callback_query.answer("Video not found. It might have been removed. 😔", show_alert=True)
             return
 
         if not DATA_CHANNEL_ID:
             logger.error("DATA_CHANNEL_ID is not set. Cannot download videos.")
-            await callback_query.answer("Video storage channel is not configured. Please contact an an admin.", show_alert=True)
+            await callback_query.answer("Video storage channel is not configured. Please contact an admin.", show_alert=True)
             return
+
+        delay_sec = get_cfg_int("DOWNLOAD_AUTO_DELETE_SECONDS", 600)
+        dl_caption, _ = await get_message(
+            "download_video_caption",
+            delete_minutes=max(1, round(delay_sec / 60)),
+            delete_seconds=delay_sec,
+        )
 
         try:
             sent_video = await client.send_video(
                 chat_id,
                 video=video['file_id'],
-                caption=(
-                    "⏳ <b>Temporary Download Generated!</b>\n\n"
-                    "This video will be automatically deleted in <b>10 minutes</b> to protect privacy. "
-                    "Please save, download, or forward it now! 🚀"
-                ),
-                protect_content=False
+                caption=dl_caption,
+                protect_content=False,
+                supports_streaming=True
             )
             create_tracked_task(auto_delete_download(client, chat_id, sent_video))
+            if used_weekly_dl_quota:
+                consume_weekly_free_quota(user_id, "weekly_downloads")
+            else:
+                record_gate_consumption("on_download_click", user_id)
             await callback_query.answer("Download initiated! 🚀")
-            logger.info(f"Premium user {user_id} successfully received download for video {video_uuid}.")
+            logger.info(f"User {user_id} successfully received download for video {video_uuid}.")
         except FileReferenceExpired:
             logger.warning(f"FileReferenceExpired during download for video {video['uuid']}. Attempting self-healing.")
             try:
-                message_id_in_channel = video.get('message_id')
-                if not message_id_in_channel:
-                    raise ValueError("No message_id found in DB for self-healing during download.")
-
-                healed_message = await client.get_messages(DATA_CHANNEL_ID, message_id_in_channel)
-                if not healed_message or not healed_message.video:
-                    raise ValueError("Failed to fetch or find video in healed message during download.")
-
-                new_file_id = healed_message.video.file_id
-                media_collection.update_one({'uuid': video['uuid']}, {'$set': {'file_id': new_file_id}})
-                logger.info(f"Database updated with new file_id for video {video['uuid']} during download.")
+                new_file_id = await _refresh_video_file_id(client, video, context=" during download")
 
                 sent_video = await client.send_video(
                     chat_id,
                     video=new_file_id,
-                    caption=(
-                        "⏳ <b>Temporary Download Generated!</b>\n\n"
-                        "This video will be automatically deleted in <b>10 minutes</b> to protect privacy. "
-                        "Please save, download, or forward it now! 🚀"
-                    ),
-                    protect_content=False
+                    caption=dl_caption,
+                    protect_content=False,
+                    supports_streaming=True
                 )
                 create_tracked_task(auto_delete_download(client, chat_id, sent_video))
+                if used_weekly_dl_quota:
+                    consume_weekly_free_quota(user_id, "weekly_downloads")
+                else:
+                    record_gate_consumption("on_download_click", user_id)
                 await callback_query.answer("Download initiated! 🚀")
-                logger.info(f"Premium user {user_id} successfully received download for video {video_uuid} after self-healing.")
+                logger.info(f"User {user_id} successfully received download for video {video_uuid} after self-healing.")
             except Exception as heal_e:
                 logger.error(f"Self-healing failed during download for video {video['uuid']}: {heal_e}", exc_info=True)
                 await callback_query.answer("❌ Failed to send video for download. Please try again later. 😥", show_alert=True)
@@ -4503,9 +6094,11 @@ async def bookmark_video_callback(client: Client, callback_query: CallbackQuery)
 
     logger.info(f"User {user_id} requested to bookmark video {video_uuid}.")
 
-    if not has_free_video_access(user_id, current_video_uuid=video_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, callback_query.message.chat.id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=video_uuid
+    ):
         return
 
     if not await check_membership(client, user_id):
@@ -4526,10 +6119,17 @@ async def bookmark_video_callback(client: Client, callback_query: CallbackQuery)
             await callback_query.answer("This video is already bookmarked! ❤️", show_alert=True)
             return
 
-        is_premium = is_premium_user(user_id)
+        has_unlocked_access = user_can_access_video(user_id)
 
-        if not is_premium and len(bookmarked_videos) >= config.FREE_USER_SAVE_LIMIT:
-            await callback_query.answer(f"You've reached your limit of {config.FREE_USER_SAVE_LIMIT} saved videos! Upgrade to Premium for unlimited saves. ✨", show_alert=True)
+        free_save_limit = get_cfg_int("FREE_USER_SAVE_LIMIT", 5)
+        if not has_unlocked_access and len(bookmarked_videos) >= free_save_limit:
+            await callback_query.answer(f"Save limit reached ({free_save_limit})! Unlock to save more.", show_alert=True)
+            try:
+                await callback_query.message.delete()
+            except Exception:
+                pass
+            clear_active_video_message(user_id)
+            await send_access_limit_reached_message(client, callback_query.message.chat.id)
             return
 
         video_data = get_video_by_uuid(video_uuid)
@@ -4537,13 +6137,16 @@ async def bookmark_video_callback(client: Client, callback_query: CallbackQuery)
             await callback_query.answer("Cannot bookmark: video not found. 😔", show_alert=True)
             return
 
-        # Add the video with timestamp for ordering and its category for filtering
-        bookmarked_videos.append({'uuid': video_uuid, 'bookmarked_at': datetime.now(timezone.utc), 'category': video_data.get('category')})
-
-        users_collection.update_one(
-            {'user_id': user_id},
-            {'$set': {'bookmarked_videos': bookmarked_videos}}
+        # Atomically push bookmark only if the UUID does not already exist
+        new_bookmark = {'uuid': video_uuid, 'bookmarked_at': datetime.now(timezone.utc), 'category': video_data.get('category')}
+        update_result = users_collection.update_one(
+            {'user_id': user_id, 'bookmarked_videos.uuid': {'$ne': video_uuid}},
+            {'$push': {'bookmarked_videos': new_bookmark}}
         )
+
+        if update_result.modified_count == 0:
+            await callback_query.answer("This video is already bookmarked! ❤️", show_alert=True)
+            return
 
         await callback_query.answer("Video bookmarked successfully! ❤️")
         logger.info(f"User {user_id} bookmarked video {video_uuid}.")
@@ -4552,7 +6155,7 @@ async def bookmark_video_callback(client: Client, callback_query: CallbackQuery)
         logger.error(f"Error handling bookmark for user {user_id}, video {video_uuid}: {e}", exc_info=True)
         await callback_query.answer("❌ Failed to bookmark video. Please try again later. 😥", show_alert=True)
 
-@bot.on_message(filters.regex("^🔖 Saved Videos$") & filters.private)
+@bot.on_message(_match_main_kb_label(2) & filters.private)
 async def saved_videos_btn(client: Client, message: Message):
     """Handles 'Saved Videos' button click by showing categories of saved videos."""
     user_id = message.from_user.id
@@ -4570,21 +6173,27 @@ async def saved_videos_btn(client: Client, message: Message):
         logger.warning(f"User {user_id} hit rate limit in saved_videos_btn.")
         return
 
-    if not user_can_access_video(user_id):
-        logger.info(f"User {user_id} has no access, prompting earning options for saved videos.")
-        await send_token_earning_options(client, message)
+    if not await check_gate_requirement(
+        "on_saved_videos_click", client, user_id, chat_id,
+        message_obj=message
+    ):
+        logger.info(f"User {user_id} blocked by on_saved_videos_click gate.")
         return
+
+    record_gate_consumption("on_saved_videos_click", user_id)
 
     user = users_collection.find_one({'user_id': user_id})
     if not user or not user.get('bookmarked_videos'):
-        await message.reply("You haven't saved any videos yet. ❤️ Click 'Get Video' and then 'Bookmark' your favorites! ✨", reply_markup=await get_main_keyboard(user_id))
+        empty_text, empty_kb = await get_message("saved_empty")
+        await message.reply(empty_text, reply_markup=empty_kb)
         return
 
     # Get the keyboard with categories from saved videos
     saved_cats_keyboard = saved_category_keyboard(user_id)
 
     if saved_cats_keyboard.inline_keyboard[0][0].callback_data in ["no_saved_videos", "no_valid_saved_videos"]:
-        await message.reply("You haven't saved any valid videos yet. ❤️ Click 'Get Video' and then 'Bookmark' your favorites! ✨", reply_markup=await get_main_keyboard(user_id))
+        empty_text, empty_kb = await get_message("saved_empty")
+        await message.reply(empty_text, reply_markup=empty_kb)
         return
 
     message_id_to_edit_or_delete = message.id
@@ -4612,44 +6221,20 @@ async def remove_saved_video_callback(client: Client, callback_query: CallbackQu
     chat_id = callback_query.message.chat.id
     logger.info(f"User {user_id} requested to remove saved video {video_uuid}.")
 
-    if not has_free_video_access(user_id, current_video_uuid=video_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_saved_videos_click", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=video_uuid
+    ):
         return
 
-    if not await check_membership(client, user_id):
-        await send_force_subscribe_message(client, user_id)
+    if not await _ensure_membership_and_rate(
+        client, user_id, chat_id, callback_query=callback_query, check_rate=False
+    ):
         return
-
-    create_tracked_task(check_premium_status_and_notify(client, user_id))
 
     try:
-        current_active_tracked_message = active_video_message.get(user_id)
-        if current_active_tracked_message and \
-           current_active_tracked_message.get('message_id') == callback_query.message.id and \
-           datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
-
-            logger.warning(f"User {user_id} tried to remove saved video but menu expired.")
-            await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
-            try:
-                await client.delete_messages(chat_id, callback_query.message.id)
-            except MessageIdInvalid:
-                pass
-            except Exception as e:
-                logger.warning(f"Failed to delete expired menu message for user {user_id}: {e}")
-            clear_active_video_message(user_id)
-            await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
-            return
-
-        if current_active_tracked_message and current_active_tracked_message.get('message_id') != callback_query.message.id:
-            logger.warning(f"User {user_id} clicked old menu button. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
-            await callback_query.answer("This menu is outdated. Please use the latest one. 🔄", show_alert=True)
-            try:
-                await client.delete_messages(chat_id, callback_query.message.id)
-            except MessageIdInvalid:
-                pass
-            except Exception as e:
-                logger.warning(f"Failed to delete outdated menu message for user {user_id}: {e}")
+        if not await _check_active_menu_state(client, user_id, callback_query):
             return
 
         result = users_collection.update_one(
@@ -4742,49 +6327,22 @@ async def view_saved_video_callback(client: Client, callback_query: CallbackQuer
 
     logger.info(f"User {user_id} requested to view saved video {video_uuid}.")
 
-    if not await check_membership(client, user_id):
-        await send_force_subscribe_message(client, user_id)
+    if not await _ensure_membership_and_rate(
+        client, user_id, chat_id, callback_query=callback_query,
+        rate_msg="⚠️ You're Browse too quickly. Please wait a minute and try again. ⏳"
+    ):
         return
 
-    create_tracked_task(check_premium_status_and_notify(client, user_id))
-
-    if await is_rate_limited(user_id):
-        await callback_query.answer("⚠️ You're Browse too quickly. Please wait a minute and try again. ⏳", show_alert=True)
-        return
-
-    current_active_tracked_message = active_video_message.get(user_id)
-    if current_active_tracked_message and \
-       current_active_tracked_message.get('message_id') == callback_query.message.id and \
-       datetime.now(timezone.utc) - current_active_tracked_message.get('timestamp', datetime.min.replace(tzinfo=timezone.utc)) > timedelta(minutes=config.MENU_EXPIRY_MINUTES):
-
-        logger.warning(f"User {user_id} tried to view saved video but menu expired.")
-        await callback_query.answer("Menu expired. Click '🎞️ Get Video' to restart. ⏰", show_alert=True)
-        try:
-            await client.delete_messages(chat_id, callback_query.message.id)
-        except MessageIdInvalid:
-            pass
-        except Exception as e:
-                logger.warning(f"Failed to delete expired menu message for user {user_id}: {e}")
-        clear_active_video_message(user_id)
-        await client.send_message(chat_id, "Your menu has expired. Please click '🎞️ Get Video' to get a new one. ⏰")
-        return
-
-    if current_active_tracked_message and current_active_tracked_message.get('message_id') != callback_query.message.id:
-        logger.warning(f"User {user_id} clicked old menu button. Callback Message ID: {callback_query.message.id}, Active Menu ID: {current_active_tracked_message.get('message_id')}")
-        await callback_query.answer("This menu is outdated. Please use the latest one. 🔄", show_alert=True)
-        try:
-            await client.delete_messages(chat_id, callback_query.message.id)
-        except MessageIdInvalid:
-            pass
-        except Exception as e:
-            logger.warning(f"Failed to delete outdated menu message for user {user_id}: {e}")
+    if not await _check_active_menu_state(client, user_id, callback_query):
         return
 
     wait_msg = await callback_query.message.reply("Just a moment, checking your access...")
-    if not has_free_video_access(user_id, limit=1):
+    if not await check_gate_requirement(
+        "on_saved_videos_click", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        free_limit=1
+    ):
         await wait_msg.delete()
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
         return
     await wait_msg.delete()
 
@@ -4808,7 +6366,7 @@ async def view_saved_video_callback(client: Client, callback_query: CallbackQuer
     )
 
     if sent_success:
-        mark_free_video_used(user_id)
+        record_gate_consumption("on_saved_videos_click", user_id)
         user_session_history[user_id] = {'category': video['category'], 'videos': [video['uuid']], 'position': 0, 'is_get_video': False, 'is_saved': True}
         save_history(user_id, video['uuid'], video['category'])
         await callback_query.answer()
@@ -4903,9 +6461,11 @@ async def back_to_saved_cats_callback(client: Client, callback_query: CallbackQu
     active_menu = active_video_message.get(user_id)
     current_uuid = active_menu.get('video_uuid') if active_menu else None
 
-    if not has_free_video_access(user_id, current_video_uuid=current_uuid):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_saved_videos_click", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        current_video_uuid=current_uuid
+    ):
         return
 
     if not await check_membership(client, user_id):
@@ -4920,7 +6480,8 @@ async def back_to_saved_cats_callback(client: Client, callback_query: CallbackQu
 
     saved_cats_keyboard = saved_category_keyboard(user_id)
     if saved_cats_keyboard.inline_keyboard[0][0].callback_data in ["no_saved_videos", "no_valid_saved_videos"]:
-        await client.send_message(chat_id, "You have no more saved videos. ❤️")
+        empty_text, empty_kb = await get_message("saved_empty")
+        await client.send_message(chat_id, empty_text, reply_markup=empty_kb)
         return
 
     sent_message = await client.send_message(
@@ -4945,9 +6506,11 @@ async def get_default_video_callback(client: Client, callback_query: CallbackQue
 
     create_tracked_task(check_premium_status_and_notify(client, user_id))
 
-    if not has_free_video_access(user_id, limit=2):
-        await callback_query.answer("Human verification required! 🔐", show_alert=True)
-        await send_token_earning_options(client, callback_query.message)
+    if not await check_gate_requirement(
+        "on_daily_limit_hit", client, user_id, chat_id,
+        callback_query=callback_query, message_obj=callback_query.message,
+        free_limit=get_cfg_int("GETVIDEO_MIN_ACCESS_LIMIT", 2)
+    ):
         return
 
     video = get_random_video()
@@ -4968,7 +6531,7 @@ async def get_default_video_callback(client: Client, callback_query: CallbackQue
         force_new_message=True
     )
     if sent_success:
-        mark_free_video_used(user_id)
+        record_gate_consumption("on_daily_limit_hit", user_id)
         user_session_history[user_id] = {'videos': [video['uuid']], 'position': 0, 'is_get_video': True}
         save_history(user_id, video['uuid'], "default (all)")
     await callback_query.answer()
@@ -5252,7 +6815,7 @@ async def remove_all_new_user_free_scrolls_cmd(client: Client, message: Message)
         # It sets the 'new_user_scrolls_used' field to the value of config.NEW_USER_SCROLLS.
         result = users_collection.update_many(
             {},
-            {'$set': {'new_user_scrolls_used': config.NEW_USER_SCROLLS}}
+            {'$set': {'new_user_scrolls_used': get_cfg_int("NEW_USER_SCROLLS", 0)}}
         )
 
         # result.modified_count will contain the number of users that were updated.
@@ -5270,9 +6833,9 @@ async def remove_all_new_user_free_scrolls_cmd(client: Client, message: Message)
 # --- Batch Add Videos ---
 
 async def delayed_start_processing(user_id: int, client: Client):
-    """Waits for 5 seconds of silence before starting batch processing."""
+    """Waits for configured seconds of silence before starting batch processing."""
     try:
-        await asyncio.sleep(5)
+        await asyncio.sleep(get_cfg_int("BATCH_PROCESSING_DELAY_SECONDS", 5))
         state = batch_add_state.get(user_id)
         if state and not state.get('is_processing') and state.get('video_queue'):
             state['is_processing'] = True
@@ -5324,7 +6887,8 @@ async def process_batch_queue(user_id: int, client: Client):
 
             sent_video_message = await client.send_video(
                 chat_id=DATA_CHANNEL_ID, video=message.video.file_id,
-                caption=caption_to_use
+                caption=caption_to_use,
+                supports_streaming=True
             )
             if not sent_video_message or not sent_video_message.video:
                 raise Exception("send_video did not return a valid video message.")
@@ -5485,12 +7049,8 @@ async def stop_cmd(client: Client, message: Message):
             cleared_states.append(msg)
 
         # Clear other possible states
-        for state_dict in [admin_shortener_setup_state, admin_rename_category_state,
-                        admin_delete_user_state, admin_fsub_state, admin_data_channel_state]:
-            if user_id in state_dict:
-                del state_dict[user_id]
-                if "Input Flows" not in cleared_states:
-                    cleared_states.append("Input Flows")
+        if clear_admin_input_states(user_id):
+            cleared_states.append("Input Flows")
 
         if cleared_states:
             await message.reply(f"✅ Process stopped: {', '.join(cleared_states)}")
@@ -5633,6 +7193,8 @@ async def delayed_upload_done_notification(user_id: int, client: Client):
         pass
     except Exception as e:
         logger.error(f"Error in delayed_upload_done_notification for user {user_id}: {e}", exc_info=True)
+    finally:
+        upload_inactivity_timers.pop(user_id, None)
 
 async def handle_user_upload(client: Client, message: Message):
     """Processes a video uploaded by a user."""
@@ -5733,22 +7295,22 @@ async def handle_user_upload(client: Client, message: Message):
 
     # 8. Notify User (Maintain ONE status message per upload session)
     if UPLOAD_CONFIG['auto_give_scrolls']:
-        total_scrolls_granted = session_count * UPLOAD_CONFIG['temp_scrolls_amount']
-        reward_text = f" You received **+{total_scrolls_granted} temporary scrolls** while waiting."
+        reward_line = f"🎁 <b>Instant Reward:</b> <code>+{UPLOAD_CONFIG['temp_scrolls_amount']} Temporary Scrolls added!</code>"
     else:
         if threshold_met:
-            reward_text = ""
+            reward_line = ""
         else:
             more_needed = min_req - (session_count % min_req)
-            reward_text = f"\n\n🚀 **Upload {more_needed} more video(s)** to receive your waiting reward!"
+            reward_line = f"🚀 <b>Upload {more_needed} more video(s)</b> to receive your waiting reward!"
 
     cat_display = html.escape(category) if category else "Default"
-    confirmation = (
-        "✅ **Video received! Thank you for contributing.**\n\n"
-        f"📦 Videos uploaded this session: **{session_count}**\n"
-        f"🗂️ Category: `{cat_display}`\n"
-        f"⏳ Status: `Pending Approval`\n\n"
-        f"Your contribution is under review.{reward_text}"
+    confirmation, _ = await get_message(
+        "upload_received_status",
+        session_count=session_count,
+        max_session=UPLOAD_CONFIG.get('session_limit_count', 10),
+        category=cat_display,
+        scrolls_amount=UPLOAD_CONFIG.get('temp_scrolls_amount', 20),
+        reward_line=reward_line,
     )
 
     status_msg_id = user_upload_state[user_id].get('status_message_id')
@@ -6171,11 +7733,7 @@ async def bypass_limit_cmd(client: Client, message: Message):
             await message.reply("Invalid input. Please provide a non-negative integer for seconds.")
             return
 
-        settings_collection.update_one(
-            {'_id': 'bot_settings'},
-            {'$set': {'bypass_limit_seconds': seconds}},
-            upsert=True
-        )
+        set_cfg("BYPASS_LIMIT_SECONDS", seconds)
 
         if seconds == 0:
             await message.reply(f"✅ Bypass detection has been disabled.")
@@ -6377,7 +7935,7 @@ async def create_batch_link_cmd(client: Client, message: Message):
         "created_at": datetime.now(timezone.utc)
     })
 
-    share_link = f"https://t.me/{config.BOT_USERNAME[1:]}?start=batch_{batch_id}"
+    share_link = f"https://t.me/{get_bot_username_clean()}?start=batch_{batch_id}"
 
     await message.reply(
         f"✅ Batch link created successfully for <b>{len(video_uuids)}</b> videos!\n\n"
@@ -6624,7 +8182,7 @@ async def back_to_fsub_list_callback(client: Client, callback_query: CallbackQue
 
 # NEW: Admin command for setting data channel
 @bot.on_message(filters.command("configupload") & filters.private & admin_only)
-async def config_upload_cmd(client: Client, message: Message):
+async def config_upload_cmd(client: Client, message: Message, edit_message: Message = None, show_setconfig_back: bool = False):
     """Admin command to configure upload settings."""
     milestones_str = "\n".join([f"   • {k} videos -> {v} hours" for k, v in sorted(UPLOAD_CONFIG.get('milestones', {}).items(), key=lambda x: int(x[0]))])
     if not milestones_str:
@@ -6646,16 +8204,22 @@ async def config_upload_cmd(client: Client, message: Message):
         "Tap a button to change a setting:"
     )
 
-    reply_markup = InlineKeyboardMarkup([
+    rows = [
         [InlineKeyboardButton("🔢 Min Uploads", callback_data="cfg_upl_min_count"), InlineKeyboardButton("⏳ Max Pending", callback_data="cfg_upl_max_pending")],
         [InlineKeyboardButton("📅 Daily Max", callback_data="cfg_upl_daily"), InlineKeyboardButton("📜 Toggle Scrolls", callback_data="cfg_upl_toggle_scrolls")],
         [InlineKeyboardButton("➕ Scrolls Amt", callback_data="cfg_upl_scroll_amt"), InlineKeyboardButton("🕒 Scrolls Expiry", callback_data="cfg_upl_scroll_exp"), InlineKeyboardButton("📴 Disable Expiry", callback_data="cfg_upl_disable_expiry")],
         [InlineKeyboardButton("🎁 Token Reward", callback_data="cfg_upl_reward_tokens"), InlineKeyboardButton("🏆 Milestones", callback_data="cfg_upl_toggle_milestones")],
         [InlineKeyboardButton("⏲️ Session Limit", callback_data="cfg_upl_sess_cnt"), InlineKeyboardButton("⏱️ Session Time", callback_data="cfg_upl_sess_min")],
-        [InlineKeyboardButton("📝 Edit Milestones", callback_data="cfg_upl_edit_milestones")]
-    ])
+        [InlineKeyboardButton("📝 Edit Milestones", callback_data="cfg_upl_edit_milestones")],
+    ]
+    if show_setconfig_back or edit_message is not None:
+        rows.append([InlineKeyboardButton("🔙 Back to /setconfig", callback_data="sc_home")])
+    reply_markup = InlineKeyboardMarkup(rows)
 
-    await message.reply(text, reply_markup=reply_markup)
+    if edit_message is not None:
+        await safe_edit_or_send(client, edit_message.chat.id, text, reply_markup=reply_markup, edit_message=edit_message)
+    else:
+        await message.reply(text, reply_markup=reply_markup)
 
 @bot.on_callback_query(filters.regex(r"^cfg_upl_(.+)$"))
 async def config_upload_callback(client: Client, callback_query: CallbackQuery):
@@ -6800,13 +8364,8 @@ async def turnoff_shortener_cmd(client: Client, message: Message):
             return # Ignore other /turnoff commands or pass to handle_text_input if propagation continued
 
     try:
-        settings_collection.update_one(
-            {'_id': 'bot_settings'},
-            {'$set': {'shortener_disabled': True}},
-            upsert=True
-        )
-        SHORTENER_DISABLED = True
-        await message.reply(f"✅ URL Shortener has been <b>turned OFF</b>. 'Unlock {int(config.TOKEN_ACCESS_HOURS)}-Hour Access' and Tutorial buttons are now hidden from users. 🚫")
+        set_cfg("SHORTENER_DISABLED", True)
+        await message.reply(f"✅ URL Shortener has been <b>turned OFF</b>. 'Unlock {int(get_cfg_float('TOKEN_ACCESS_HOURS', 6.0))}-Hour Access' and Tutorial buttons are now hidden from users. 🚫")
         logger.info(f"Admin {message.from_user.id} turned off the shortener.")
     except Exception as e:
         logger.error(f"Error in /turnoff_shortener: {e}", exc_info=True)
@@ -6823,12 +8382,7 @@ async def turnon_shortener_cmd(client: Client, message: Message):
             return
 
     try:
-        settings_collection.update_one(
-            {'_id': 'bot_settings'},
-            {'$set': {'shortener_disabled': False}},
-            upsert=True
-        )
-        SHORTENER_DISABLED = False
+        set_cfg("SHORTENER_DISABLED", False)
         await message.reply("✅ URL Shortener has been <b>turned ON</b>. All options are now visible to users. 🔓")
         logger.info(f"Admin {message.from_user.id} turned on the shortener.")
     except Exception as e:
@@ -6851,12 +8405,7 @@ async def config_token_button_cmd(client: Client, message: Message):
         action = args[1].lower()
         if action in ["on", "visible", "show", "true", "enable"]:
             try:
-                settings_collection.update_one(
-                    {'_id': 'bot_settings'},
-                    {'$set': {'token_button_disabled': False}},
-                    upsert=True
-                )
-                TOKEN_BUTTON_DISABLED = False
+                set_cfg("TOKEN_BUTTON_DISABLED", False)
                 await message.reply("✅ 'Get Red Token' button is now <b>VISIBLE</b> to all users. 👁️")
                 logger.info(f"Admin {message.from_user.id} made token button visible.")
             except Exception as e:
@@ -6864,12 +8413,7 @@ async def config_token_button_cmd(client: Client, message: Message):
                 await message.reply("❌ Failed to update setting. Check logs.")
         elif action in ["off", "invisible", "hide", "false", "disable"]:
             try:
-                settings_collection.update_one(
-                    {'_id': 'bot_settings'},
-                    {'$set': {'token_button_disabled': True}},
-                    upsert=True
-                )
-                TOKEN_BUTTON_DISABLED = True
+                set_cfg("TOKEN_BUTTON_DISABLED", True)
                 await message.reply("✅ 'Get Red Token' button is now <b>INVISIBLE</b> (hidden) for all users. 🕵️")
                 logger.info(f"Admin {message.from_user.id} made token button invisible.")
             except Exception as e:
@@ -6908,12 +8452,7 @@ async def config_token_button_on_callback(client: Client, callback_query: Callba
 
     global TOKEN_BUTTON_DISABLED
     try:
-        settings_collection.update_one(
-            {'_id': 'bot_settings'},
-            {'$set': {'token_button_disabled': False}},
-            upsert=True
-        )
-        TOKEN_BUTTON_DISABLED = False
+        set_cfg("TOKEN_BUTTON_DISABLED", False)
         await callback_query.answer("✅ 'Get Red Token' button is now visible!", show_alert=True)
 
         status_text = "👁️ Visible (Shown)"
@@ -6946,12 +8485,7 @@ async def config_token_button_off_callback(client: Client, callback_query: Callb
 
     global TOKEN_BUTTON_DISABLED
     try:
-        settings_collection.update_one(
-            {'_id': 'bot_settings'},
-            {'$set': {'token_button_disabled': True}},
-            upsert=True
-        )
-        TOKEN_BUTTON_DISABLED = True
+        set_cfg("TOKEN_BUTTON_DISABLED", True)
         await callback_query.answer("✅ 'Get Red Token' button is now invisible!", show_alert=True)
 
         status_text = "🕵️ Invisible (Hidden)"
@@ -7339,7 +8873,1037 @@ async def handle_text_input(client: Client, message: Message):
                 del admin_data_channel_state[user_id]
             return
 
+        # --- /setmsg interactive text input ---
+        if user_id in admin_setmsg_state:
+            st = admin_setmsg_state[user_id]
+            if text_input.lower() == "cancel":
+                del admin_setmsg_state[user_id]
+                await message.reply("❌ Cancelled <code>/setmsg</code> edit.")
+                return
+            mode = st.get("mode")
+            msg_idx = st.get("msg_idx")
+            msg_page = st.get("page", 0)
+            msg_key = MESSAGE_KEYS_LIST[msg_idx] if (msg_idx is not None and 0 <= msg_idx < len(MESSAGE_KEYS_LIST)) else None
+
+            if mode == "edit_text" and msg_key:
+                entry = get_msg_entry(msg_key)
+                max_len = entry.get("max_len", 4096)
+                allow_html = entry.get("allow_html", True)
+                raw_text = message.text  # preserve admin formatting/newlines
+                sample_vars = dict(entry.get("sample_vars") or {})
+                ok, err = validate_template_format(raw_text, sample_vars)
+                if ok:
+                    ok, err = validate_html_and_length(raw_text, max_len=max_len, allow_html=allow_html)
+                if ok:
+                    sample_rendered = safe_format(raw_text, **sample_vars)
+                    ok2, err2 = validate_html_and_length(sample_rendered, max_len=max_len, allow_html=allow_html)
+                    if not ok2:
+                        ok, err = False, f"Rendered preview check failed: {err2}"
+                if not ok:
+                    await message.reply(
+                        f"❌ <b>Validation Failed:</b> {html.escape(err)}\n\n"
+                        f"Please fix and send again, or send <code>cancel</code> to abort."
+                    )
+                    return
+                save_msg_override(msg_key, text=raw_text)
+                del admin_setmsg_state[user_id]
+                await message.reply(f"✅ Saved updated text for <b>{html.escape(entry.get('title', msg_key))}</b>!")
+                await send_setmsg_detail(client, message.chat.id, msg_idx, page=msg_page)
+                return
+
+            if mode in ("edit_btn_label", "edit_btn_url") and msg_key:
+                b_idx = st.get("btn_idx", 0)
+                entry = get_msg_entry(msg_key)
+                btns = copy.deepcopy(entry.get("buttons", []))
+                if not (0 <= b_idx < len(btns)):
+                    del admin_setmsg_state[user_id]
+                    await message.reply("❌ Button not found.")
+                    return
+                if mode == "edit_btn_label":
+                    if len(text_input) > 64:
+                        await message.reply("❌ Button label is too long (max 64 chars). Try again or send <code>cancel</code>.")
+                        return
+                    ok_fmt, err_fmt = validate_template_format(text_input, entry.get("sample_vars"))
+                    if not ok_fmt:
+                        await message.reply(f"❌ {html.escape(err_fmt)}\n\nTry again or send <code>cancel</code>.")
+                        return
+                    btns[b_idx]["label"] = text_input
+                else:
+                    if not (text_input.startswith("http://") or text_input.startswith("https://") or text_input.startswith("tg://") or ("{" in text_input and "}" in text_input)):
+                        await message.reply("❌ URL must start with <code>http://</code>, <code>https://</code>, <code>tg://</code>, or use a valid placeholder like <code>{buy_url}</code>. Try again or send <code>cancel</code>.")
+                        return
+                    btns[b_idx]["value"] = text_input
+                save_msg_override(msg_key, buttons=btns)
+                del admin_setmsg_state[user_id]
+                await message.reply("✅ Button updated!")
+                await send_setmsg_buttons_menu(client, message.chat.id, msg_idx, page=msg_page)
+                return
+
+            if mode == "edit_gate_scrolls":
+                gate_idx = st.get("gate_idx", 0)
+                if not (0 <= gate_idx < len(GATE_KEYS_LIST)):
+                    del admin_setmsg_state[user_id]
+                    return
+                try:
+                    cost = int(text_input)
+                    if cost < 1 or cost > 100:
+                        raise ValueError("Must be 1..100")
+                except ValueError:
+                    await message.reply("❌ Enter a valid integer between 1 and 100, or send <code>cancel</code>.")
+                    return
+                gate_key = GATE_KEYS_LIST[gate_idx]
+                save_gate_policy(gate_key, {"scroll_cost": cost})
+                del admin_setmsg_state[user_id]
+                await message.reply(f"✅ Scroll cost updated to <b>{cost}</b>.")
+                await send_setmsg_gate_detail(client, message.chat.id, gate_idx)
+                return
+
+            if mode == "edit_gate_alert":
+                gate_idx = st.get("gate_idx", 0)
+                if not (0 <= gate_idx < len(GATE_KEYS_LIST)):
+                    del admin_setmsg_state[user_id]
+                    return
+                if len(text_input) > 200:
+                    await message.reply("❌ Alert popup text cannot exceed 200 characters. Try again or send <code>cancel</code>.")
+                    return
+                gate_key = GATE_KEYS_LIST[gate_idx]
+                save_gate_policy(gate_key, {"alert_text": text_input})
+                del admin_setmsg_state[user_id]
+                await message.reply("✅ Gate popup alert updated!")
+                await send_setmsg_gate_detail(client, message.chat.id, gate_idx)
+                return
+
+        # --- /setconfig interactive text input ---
+        if user_id in admin_setconfig_state:
+            st = admin_setconfig_state[user_id]
+            if text_input.lower() == "cancel":
+                del admin_setconfig_state[user_id]
+                await message.reply("❌ Cancelled <code>/setconfig</code> edit.")
+                return
+            mode = st.get("mode")
+            if mode == "edit_key":
+                key_idx = st.get("key_idx", -1)
+                if not (0 <= key_idx < len(CONFIG_KEYS_LIST)):
+                    del admin_setconfig_state[user_id]
+                    return
+                cfg_key = CONFIG_KEYS_LIST[key_idx]
+                meta = CONFIG_SCHEMA[cfg_key]
+                ctype = meta["type"]
+                try:
+                    if ctype == "int":
+                        val = int(text_input)
+                        if "min" in meta and val < meta["min"]:
+                            raise ValueError(f"Minimum allowed is {meta['min']}")
+                        if "max" in meta and val > meta["max"]:
+                            raise ValueError(f"Maximum allowed is {meta['max']}")
+                        if cfg_key == "FAKE_LIKE_MIN" and val > get_cfg_int("FAKE_LIKE_MAX", 95):
+                            raise ValueError(f"Cannot exceed Fake Like Max % ({get_cfg_int('FAKE_LIKE_MAX', 95)})")
+                        if cfg_key == "FAKE_LIKE_MAX" and val < get_cfg_int("FAKE_LIKE_MIN", 45):
+                            raise ValueError(f"Cannot be less than Fake Like Min % ({get_cfg_int('FAKE_LIKE_MIN', 45)})")
+                    elif ctype == "float":
+                        val = float(text_input)
+                        if "min" in meta and val < meta["min"]:
+                            raise ValueError(f"Minimum allowed is {meta['min']}")
+                    elif ctype == "url":
+                        val = text_input
+                        if not (val.startswith("http://") or val.startswith("https://") or val.startswith("tg://")):
+                            raise ValueError("URL must start with http://, https://, or tg://")
+                    else:
+                        val = text_input
+                        if not val:
+                            raise ValueError("Value cannot be empty")
+                except ValueError as ve:
+                    await message.reply(f"❌ Invalid value: {html.escape(str(ve))}\n\nTry again or send <code>cancel</code>.")
+                    return
+
+                key_page = st.get("page", 0)
+                set_cfg(cfg_key, val)
+                del admin_setconfig_state[user_id]
+                await message.reply(f"✅ Updated <b>{html.escape(meta['label'])}</b> to <code>{html.escape(str(val))}</code>.")
+                await send_setconfig_detail(client, message.chat.id, key_idx, page=key_page)
+                return
+
+            if mode in ("ms_add", "ms_edit"):
+                # Expected format: referrals:days[:label] e.g. 15:5:Gold
+                parts = [p.strip() for p in text_input.split(":", 2)]
+                try:
+                    if len(parts) < 2:
+                        raise ValueError("Use format referrals:days or referrals:days:label (e.g. 15:5:Gold Tier).")
+                    req_count = int(parts[0])
+                    days = int(parts[1])
+                    if req_count < 1 or days < 1:
+                        raise ValueError("Both referrals and days must be >= 1.")
+                    label = parts[2] if len(parts) == 3 and parts[2] else f"{req_count} Referrals"
+                except ValueError as ve:
+                    await message.reply(f"❌ {html.escape(str(ve))}\n\nTry again or send <code>cancel</code>.")
+                    return
+                ms = copy.deepcopy(get_all_referral_milestones_raw())
+                old_key = st.get("old_key")
+                existing_enabled = ms.get(old_key, {}).get("enabled", True) if mode == "ms_edit" and old_key else True
+                if mode == "ms_edit" and old_key and old_key != str(req_count):
+                    ms.pop(old_key, None)
+                ms[str(req_count)] = {"days": days, "label": label, "enabled": existing_enabled}
+                set_referral_milestones(ms)
+                del admin_setconfig_state[user_id]
+                await message.reply(f"✅ Saved milestone: <b>{req_count} Referrals → {days} Day(s)</b> ({html.escape(label)}).")
+                await send_setconfig_milestones(client, message.chat.id)
+                return
+
     logger.debug(f"User {user_id} sent text message '{message.text}' not part of any active multi-step command. Ignoring.")
+
+# ==============================================================================
+# --- PHASE 3: INTERACTIVE /setmsg ADMIN PANEL ---
+# ==============================================================================
+
+SETMSG_PAGE_SIZE = 6
+
+def _build_setmsg_home_markup() -> tuple[str, InlineKeyboardMarkup]:
+    total_msgs = len(MESSAGE_KEYS_LIST)
+    total_custom = sum(1 for k in MESSAGE_KEYS_LIST if get_msg_entry(k).get("is_customized"))
+    text = (
+        "📝 <b>Message &amp; Access Editor</b>\n\n"
+        "• <b>Categories below</b> — View, test, or edit bot texts &amp; buttons "
+        f"(<code>{total_custom}/{total_msgs}</code> edited).\n"
+        "• <b>🚦 Access Rules</b> — Pick who can use Download, Categories, Saved, or Batch, "
+        "and what screen shows when blocked.\n\n"
+        "Tap a section to begin:"
+    )
+    rows = []
+    for idx, (cat_id, cat_label) in enumerate(MESSAGE_CATEGORIES):
+        count = sum(1 for k in MESSAGE_KEYS_LIST if MESSAGE_REGISTRY[k]["category"] == cat_id)
+        custom_cnt = sum(1 for k in MESSAGE_KEYS_LIST if MESSAGE_REGISTRY[k]["category"] == cat_id and get_msg_entry(k).get("is_customized"))
+        badge = f" ({custom_cnt}/{count} ✏️)" if custom_cnt else f" ({count})"
+        rows.append([InlineKeyboardButton(f"{cat_label}{badge}", callback_data=f"sm_pg_{idx}_0")])
+    rows.append([InlineKeyboardButton("🚦 Access Rules (Who Can Use What)", callback_data="sm_gt_list")])
+    rows.append([
+        InlineKeyboardButton("❓ How It Works", callback_data="sm_help"),
+        InlineKeyboardButton("❌ Close", callback_data="sm_close"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def send_setmsg_category_page(client: Client, chat_id: int, cat_idx: int, page: int = 0, edit_message: Message = None):
+    cat_id, cat_label = MESSAGE_CATEGORIES[cat_idx]
+    keys = [k for k in MESSAGE_KEYS_LIST if MESSAGE_REGISTRY[k]["category"] == cat_id]
+    total_pages = max(1, (len(keys) + SETMSG_PAGE_SIZE - 1) // SETMSG_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    slice_keys = keys[page * SETMSG_PAGE_SIZE:(page + 1) * SETMSG_PAGE_SIZE]
+
+    text = (
+        f"<b>{html.escape(cat_label)}</b> (Page {page + 1}/{total_pages})\n\n"
+        "Tap any message to preview, edit its text, or toggle its buttons.\n"
+        "✏️ = Custom   📄 = Default"
+    )
+    rows = []
+    for k in slice_keys:
+        m_idx = MESSAGE_KEYS_LIST.index(k)
+        entry = get_msg_entry(k)
+        status_icon = "✏️" if entry.get("is_customized") else "📄"
+        rows.append([InlineKeyboardButton(f"{status_icon} {entry['title']}", callback_data=f"sm_v_{m_idx}_{page}")])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sm_pg_{cat_idx}_{page - 1}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"sm_pg_{cat_idx}_{page + 1}"))
+    if nav_row:
+        rows.append(nav_row)
+    rows.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="sm_home")])
+
+    kb = InlineKeyboardMarkup(rows)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setmsg_detail(client: Client, chat_id: int, msg_idx: int, edit_message: Message = None, page: int = 0):
+    msg_key = MESSAGE_KEYS_LIST[msg_idx]
+    entry = get_msg_entry(msg_key)
+    cat_idx = next((i for i, (cid, _) in enumerate(MESSAGE_CATEGORIES) if cid == entry["category"]), 0)
+    placeholders = ", ".join(f"<code>{{{p}}}</code>" for p in entry.get("placeholders", []))
+    preview_raw = entry.get("text", "")
+    if len(preview_raw) > 550:
+        preview_raw = preview_raw[:550] + "\n... [truncated]"
+    status = "✏️ Custom" if entry.get("is_customized") else "📄 Default"
+    btns_cnt = len(entry.get("buttons", []))
+
+    ph_line = f"\n🏷️ <b>Variables:</b> {placeholders}" if placeholders else ""
+    text = (
+        f"📝 <b>{html.escape(entry['title'])}</b> ({status})\n"
+        f"📍 <b>Shown:</b> {html.escape(entry.get('where_used', ''))}"
+        f"{ph_line}\n\n"
+        f"<b>Current Text:</b>\n<pre>{html.escape(preview_raw)}</pre>"
+    )
+    rows = [
+        [
+            InlineKeyboardButton("✏️ Edit Text", callback_data=f"sm_ed_{msg_idx}_{page}"),
+            InlineKeyboardButton("👁️ Test Preview", callback_data=f"sm_prev_{msg_idx}"),
+        ]
+    ]
+    if btns_cnt:
+        rows.append([InlineKeyboardButton(f"🔘 Edit / Hide Buttons ({btns_cnt})", callback_data=f"sm_btn_{msg_idx}_{page}")])
+    rows.append([
+        InlineKeyboardButton("♻️ Reset Default", callback_data=f"sm_rst_{msg_idx}_{page}"),
+        InlineKeyboardButton("🔙 Back", callback_data=f"sm_pg_{cat_idx}_{page}"),
+    ])
+    kb = InlineKeyboardMarkup(rows)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setmsg_buttons_menu(client: Client, chat_id: int, msg_idx: int, edit_message: Message = None, page: int = 0):
+    msg_key = MESSAGE_KEYS_LIST[msg_idx]
+    entry = get_msg_entry(msg_key)
+    btns = entry.get("buttons", [])
+    lines = [
+        f"🔘 <b>Buttons — {html.escape(entry['title'])}</b>\n",
+        "Tap 👁️/🙈 to show or hide a button, or ✏️ to rename it:\n"
+    ]
+    rows = []
+    is_unlock_screen = msg_key in UNLOCK_SCREEN_KEYS
+    allowed_unlock = set(get_enabled_unlock_buttons()) if is_unlock_screen else None
+    for b_idx, b in enumerate(btns):
+        enabled = b.get("enabled", True)
+        raw_bid = b.get("id")
+        canon_bid = _UNLOCK_BTN_ID_ALIAS.get(raw_bid, raw_bid)
+        globally_off = allowed_unlock is not None and canon_bid in {c for c, _ in UNLOCK_BUTTON_CHOICES} and canon_bid not in allowed_unlock
+        state = "⛔ Off in /settings" if globally_off else ("👁️ Shown" if enabled else "🙈 Hidden")
+        btype = b.get("type", "callback")
+        lbl_preview = b.get("label", "").strip()
+        if len(lbl_preview) > 22:
+            lbl_preview = lbl_preview[:19] + "..."
+        lines.append(f"• <b>{html.escape(b.get('label', ''))}</b> — {state}")
+        row_btns = []
+        if btype != "reply_label":
+            row_btns.append(InlineKeyboardButton(f"{'🙈 Hide' if enabled else '👁️ Show'}", callback_data=f"sm_btog_{msg_idx}_{b_idx}_{page}"))
+        row_btns.append(InlineKeyboardButton(f"✏️ {lbl_preview}", callback_data=f"sm_bed_{msg_idx}_{b_idx}_{page}"))
+        if btype == "url":
+            row_btns.append(InlineKeyboardButton("🔗 Link", callback_data=f"sm_burl_{msg_idx}_{b_idx}_{page}"))
+        rows.append(row_btns)
+    rows.append([InlineKeyboardButton("🔙 Back to Message", callback_data=f"sm_v_{msg_idx}_{page}")])
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(rows)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setmsg_gates_list(client: Client, chat_id: int, edit_message: Message = None):
+    req_map = dict(GATE_REQUIREMENTS)
+    act_map = dict(GATE_ACTIONS)
+    lines = [
+        "🚦 <b>Access Rules (Who Can Use What)</b>\n",
+        "Tap any action below to change who is allowed and what screen appears if blocked:\n"
+    ]
+    rows = []
+    for g_idx, g_key in enumerate(GATE_KEYS_LIST):
+        pol = get_gate_policy(g_key)
+        req_lbl = req_map.get(pol.get("requirement"), pol.get("requirement"))
+        act_lbl = act_map.get(pol.get("action"), pol.get("action"))
+        lines.append(f"• <b>{html.escape(pol['title'])}</b>\n   Allow: {html.escape(req_lbl)} → Blocked: {html.escape(act_lbl)}")
+        rows.append([InlineKeyboardButton(pol["title"], callback_data=f"sm_gt_{g_idx}")])
+    rows.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="sm_home")])
+    kb = InlineKeyboardMarkup(rows)
+    text = "\n".join(lines)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setmsg_gate_detail(client: Client, chat_id: int, gate_idx: int, edit_message: Message = None):
+    gate_key = GATE_KEYS_LIST[gate_idx]
+    pol = get_gate_policy(gate_key)
+    req_map = dict(GATE_REQUIREMENTS)
+    act_map = dict(GATE_ACTIONS)
+    cur_req = pol.get("requirement", "free")
+    cur_act = pol.get("action", "shortener_unlock")
+
+    extra_info = ""
+    if cur_req == "scroll_cost_n":
+        extra_info += f"\n📜 <b>Scroll Cost:</b> <code>{pol.get('scroll_cost', 1)}</code> scroll(s)"
+    if cur_act == "custom_message":
+        extra_info += f"\n📝 <b>Custom Screen:</b> <code>{html.escape(pol.get('custom_msg_key', 'vip_upsell_message'))}</code>"
+
+    text = (
+        f"🚦 <b>{html.escape(pol['title'])}</b>\n"
+        f"📍 {html.escape(pol.get('desc', ''))}\n\n"
+        f"<b>1️⃣ Who can pass:</b> {html.escape(req_map.get(cur_req, cur_req))}\n"
+        f"<b>2️⃣ If blocked, show:</b> {html.escape(act_map.get(cur_act, cur_act))}"
+        f"{extra_info}\n"
+        f"💬 <b>Popup Alert:</b> <code>{html.escape(pol.get('alert_text', ''))}</code>\n\n"
+        "Tap an option below to switch:"
+    )
+    rows = []
+    # Requirement options (2 per row)
+    req_row = []
+    for r_idx, (r_code, r_lbl) in enumerate(GATE_REQUIREMENTS):
+        mark = "✅ " if r_code == cur_req else ""
+        req_row.append(InlineKeyboardButton(f"{mark}{r_lbl}", callback_data=f"sm_greq_{gate_idx}_{r_idx}"))
+        if len(req_row) == 2:
+            rows.append(req_row)
+            req_row = []
+    if req_row:
+        rows.append(req_row)
+
+    # Action options (2 per row)
+    act_row = []
+    for a_idx, (a_code, a_lbl) in enumerate(GATE_ACTIONS):
+        mark = "🔀 " if a_code == cur_act else ""
+        act_row.append(InlineKeyboardButton(f"{mark}{a_lbl}", callback_data=f"sm_gact_{gate_idx}_{a_idx}"))
+        if len(act_row) == 2:
+            rows.append(act_row)
+            act_row = []
+    if act_row:
+        rows.append(act_row)
+
+    extra_row = [
+        InlineKeyboardButton(f"📜 Scroll Cost ({pol.get('scroll_cost', 1)})", callback_data=f"sm_gscr_{gate_idx}"),
+        InlineKeyboardButton("💬 Popup Text", callback_data=f"sm_galert_{gate_idx}"),
+    ]
+    rows.append(extra_row)
+    if cur_act == "custom_message":
+        rows.append([InlineKeyboardButton("📝 Choose Custom Screen", callback_data=f"sm_gcust_{gate_idx}_0")])
+    rows.append([
+        InlineKeyboardButton("♻️ Reset Rule", callback_data=f"sm_grst_{gate_idx}"),
+        InlineKeyboardButton("🔙 All Rules", callback_data="sm_gt_list"),
+    ])
+
+    kb = InlineKeyboardMarkup(rows)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+@bot.on_message(filters.command("setmsg") & filters.private & admin_only)
+async def setmsg_cmd(client: Client, message: Message):
+    """Opens the interactive /setmsg editor for messages, buttons, and gate routing."""
+    clear_admin_input_states(message.from_user.id)
+    text, kb = _build_setmsg_home_markup()
+    await message.reply(text, reply_markup=kb)
+
+
+@bot.on_callback_query(filters.regex(r"^sm_"))
+async def setmsg_callbacks(client: Client, callback_query: CallbackQuery):
+    user_id = callback_query.from_user.id
+    if not is_admin(user_id):
+        await callback_query.answer("❌ Admin only.", show_alert=True)
+        return
+
+    data = callback_query.data
+    chat_id = callback_query.message.chat.id
+
+    if data == "sm_close":
+        admin_setmsg_state.pop(user_id, None)
+        await callback_query.message.delete()
+        await callback_query.answer()
+        return
+
+    if data == "sm_home":
+        admin_setmsg_state.pop(user_id, None)
+        text, kb = _build_setmsg_home_markup()
+        await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data == "sm_help":
+        help_text = (
+            "❓ <b>How /setmsg Works</b>\n\n"
+            "<b>1. Edit Messages &amp; Buttons</b>\n"
+            "Pick a category → choose a message → tap <b>✏️ Edit Text</b> or <b>🔘 Edit / Hide Buttons</b>.\n"
+            "• Use Telegram HTML tags: <code>&lt;b&gt;bold&lt;/b&gt;</code>, <code>&lt;i&gt;italic&lt;/i&gt;</code>, <code>&lt;code&gt;copyable&lt;/code&gt;</code>.\n"
+            "• Keep variables like <code>{first_name}</code> intact — the bot fills them automatically.\n"
+            "• Tap <b>👁️ Test Preview</b> anytime to see how it looks to users.\n\n"
+            "<b>2. 🚦 Access Rules (Who Can Use What)</b>\n"
+            "Control who can Download, open Categories, view Saved Videos, or browse Batches — "
+            "and pick which screen appears if they are blocked.\n\n"
+            "💡 <i>Changes save instantly. Tap ♻️ Reset Default anytime to undo.</i>"
+        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Menu", callback_data="sm_home")]])
+        await safe_edit_or_send(client, chat_id, help_text, reply_markup=kb, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data == "sm_cancel_input":
+        admin_setmsg_state.pop(user_id, None)
+        await safe_edit_or_send(client, chat_id, "❌ Edit cancelled.", edit_message=callback_query.message)
+        await callback_query.answer("Cancelled")
+        return
+
+    if data.startswith("sm_pg_"):
+        _, _, cat_s, pg_s = data.split("_")
+        await send_setmsg_category_page(client, chat_id, int(cat_s), int(pg_s), edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_v_"):
+        parts = data.split("_")
+        msg_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        await send_setmsg_detail(client, chat_id, msg_idx, edit_message=callback_query.message, page=page)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_ed_"):
+        parts = data.split("_")
+        msg_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        msg_key = MESSAGE_KEYS_LIST[msg_idx]
+        entry = get_msg_entry(msg_key)
+        placeholders = ", ".join(f"<code>{{{p}}}</code>" for p in entry.get("placeholders", [])) or "<i>None</i>"
+        clear_admin_input_states(user_id, preserve="setmsg")
+        admin_setmsg_state[user_id] = {"mode": "edit_text", "msg_idx": msg_idx, "page": page}
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sm_cancel_input")]])
+        await callback_query.message.reply(
+            f"✏️ <b>Editing: {html.escape(entry['title'])}</b>\n\n"
+            f"Send your new message text below (max <code>{entry.get('max_len', 4096)}</code> chars).\n"
+            f"• Formatting: <code>&lt;b&gt;bold&lt;/b&gt;</code>, <code>&lt;i&gt;italic&lt;/i&gt;</code>, <code>&lt;code&gt;code&lt;/code&gt;</code>\n"
+            f"• Variables to keep: {placeholders}\n\n"
+            f"Tap <b>❌ Cancel</b> or type <code>cancel</code> to abort.",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_prev_"):
+        msg_idx = int(data.split("_")[2])
+        msg_key = MESSAGE_KEYS_LIST[msg_idx]
+        entry = get_msg_entry(msg_key)
+        sample_vars = dict(entry.get("sample_vars") or {})
+        sample_vars.setdefault("user_id", user_id)
+        sample_vars.setdefault("ad_url", "https://example.com/ad")
+        text, kb = await get_message(msg_key, **sample_vars)
+        try:
+            await client.send_message(chat_id, text, reply_markup=kb, disable_web_page_preview=True)
+            await callback_query.answer("🧪 Test preview sent below!")
+        except Exception as e:
+            await callback_query.answer(f"Preview error: {str(e)[:150]}", show_alert=True)
+        return
+
+    if data.startswith("sm_rst_"):
+        parts = data.split("_")
+        msg_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        msg_key = MESSAGE_KEYS_LIST[msg_idx]
+        reset_msg_override(msg_key)
+        await callback_query.answer("♻️ Reset to default!", show_alert=True)
+        await send_setmsg_detail(client, chat_id, msg_idx, edit_message=callback_query.message, page=page)
+        return
+
+    if data.startswith("sm_btn_"):
+        parts = data.split("_")
+        msg_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        await send_setmsg_buttons_menu(client, chat_id, msg_idx, edit_message=callback_query.message, page=page)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_btog_"):
+        parts = data.split("_")
+        msg_idx, b_idx = int(parts[2]), int(parts[3])
+        page = int(parts[4]) if len(parts) > 4 else 0
+        msg_key = MESSAGE_KEYS_LIST[msg_idx]
+        entry = get_msg_entry(msg_key)
+        btns = copy.deepcopy(entry.get("buttons", []))
+        if 0 <= b_idx < len(btns):
+            btns[b_idx]["enabled"] = not btns[b_idx].get("enabled", True)
+            save_msg_override(msg_key, buttons=btns)
+        await send_setmsg_buttons_menu(client, chat_id, msg_idx, edit_message=callback_query.message, page=page)
+        await callback_query.answer("Button visibility updated!")
+        return
+
+    if data.startswith("sm_bed_") or data.startswith("sm_burl_"):
+        parts = data.split("_")
+        is_url = parts[1] == "burl"
+        msg_idx, b_idx = int(parts[2]), int(parts[3])
+        page = int(parts[4]) if len(parts) > 4 else 0
+        msg_key = MESSAGE_KEYS_LIST[msg_idx]
+        entry = get_msg_entry(msg_key)
+        btn = entry["buttons"][b_idx]
+        clear_admin_input_states(user_id, preserve="setmsg")
+        admin_setmsg_state[user_id] = {
+            "mode": "edit_btn_url" if is_url else "edit_btn_label",
+            "msg_idx": msg_idx,
+            "btn_idx": b_idx,
+            "page": page,
+        }
+        what = "URL" if is_url else "label"
+        cur_val = btn.get("value", "") if is_url else btn.get("label", "")
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sm_cancel_input")]])
+        await callback_query.message.reply(
+            f"✏️ Send the new <b>{what}</b> for <b>{html.escape(btn.get('label', btn['id']))}</b>:\n"
+            f"Current: <code>{html.escape(cur_val)}</code>\n\nTap <b>❌ Cancel</b> or type <code>cancel</code> to abort.",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data == "sm_gt_list":
+        await send_setmsg_gates_list(client, chat_id, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_gt_"):
+        gate_idx = int(data.split("_")[2])
+        await send_setmsg_gate_detail(client, chat_id, gate_idx, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_greq_"):
+        _, _, g_s, r_s = data.split("_")
+        gate_idx, req_idx = int(g_s), int(r_s)
+        save_gate_policy(GATE_KEYS_LIST[gate_idx], {"requirement": GATE_REQUIREMENTS[req_idx][0]})
+        await callback_query.answer("✅ Requirement updated!")
+        await send_setmsg_gate_detail(client, chat_id, gate_idx, edit_message=callback_query.message)
+        return
+
+    if data.startswith("sm_gact_"):
+        _, _, g_s, a_s = data.split("_")
+        gate_idx, act_idx = int(g_s), int(a_s)
+        save_gate_policy(GATE_KEYS_LIST[gate_idx], {"action": GATE_ACTIONS[act_idx][0]})
+        await callback_query.answer("🔀 Blocked screen updated!")
+        await send_setmsg_gate_detail(client, chat_id, gate_idx, edit_message=callback_query.message)
+        return
+
+    if data.startswith("sm_gcust_"):
+        _, _, g_s, pg_s = data.split("_")
+        gate_idx, page = int(g_s), int(pg_s)
+        per_page = 8
+        total_pages = max(1, (len(MESSAGE_KEYS_LIST) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        rows = []
+        for m_idx in range(page * per_page, min(len(MESSAGE_KEYS_LIST), (page + 1) * per_page)):
+            mk = MESSAGE_KEYS_LIST[m_idx]
+            rows.append([InlineKeyboardButton(MESSAGE_REGISTRY[mk]["title"], callback_data=f"sm_gcsel_{gate_idx}_{m_idx}")])
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sm_gcust_{gate_idx}_{page - 1}"))
+        if page < total_pages - 1:
+            nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"sm_gcust_{gate_idx}_{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([InlineKeyboardButton("🔙 Back to Trigger", callback_data=f"sm_gt_{gate_idx}")])
+        await safe_edit_or_send(
+            client, chat_id,
+            "📝 <b>Select Custom Message for this Trigger:</b>",
+            reply_markup=InlineKeyboardMarkup(rows),
+            edit_message=callback_query.message,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_gcsel_"):
+        _, _, g_s, m_s = data.split("_")
+        gate_idx, msg_idx = int(g_s), int(m_s)
+        save_gate_policy(GATE_KEYS_LIST[gate_idx], {"action": "custom_message", "custom_msg_key": MESSAGE_KEYS_LIST[msg_idx]})
+        await callback_query.answer("✅ Custom message linked!")
+        await send_setmsg_gate_detail(client, chat_id, gate_idx, edit_message=callback_query.message)
+        return
+
+    if data.startswith("sm_gscr_"):
+        gate_idx = int(data.split("_")[2])
+        clear_admin_input_states(user_id, preserve="setmsg")
+        admin_setmsg_state[user_id] = {"mode": "edit_gate_scrolls", "gate_idx": gate_idx}
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sm_cancel_input")]])
+        await callback_query.message.reply(
+            "📜 How many scrolls should this action cost? Send a number (<code>1</code>–<code>100</code>):",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_galert_"):
+        gate_idx = int(data.split("_")[2])
+        clear_admin_input_states(user_id, preserve="setmsg")
+        admin_setmsg_state[user_id] = {"mode": "edit_gate_alert", "gate_idx": gate_idx}
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sm_cancel_input")]])
+        await callback_query.message.reply(
+            "💬 Send the short popup alert text shown when blocked (max 200 chars, plain text):",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sm_grst_"):
+        gate_idx = int(data.split("_")[2])
+        reset_gate_policy(GATE_KEYS_LIST[gate_idx])
+        await callback_query.answer("♻️ Gate reset to default!", show_alert=True)
+        await send_setmsg_gate_detail(client, chat_id, gate_idx, edit_message=callback_query.message)
+        return
+
+
+# ==============================================================================
+# --- PHASE 4: UNIFIED /setconfig ADMIN PANEL ---
+# ==============================================================================
+
+SETCONFIG_PAGE_SIZE = 7
+
+def _build_setconfig_home_markup() -> tuple[str, InlineKeyboardMarkup]:
+    ub_summary = get_unlock_buttons_summary()
+    short_st = "OFF" if get_cfg_bool("SHORTENER_DISABLED", False) else "ON"
+    prot_st = "ON" if get_cfg_bool("PROTECT_CONTENT", True) else "OFF"
+    age_st = "ON" if get_cfg_bool("AGE_VERIFICATION_ENABLED", True) else "OFF"
+    ms_st = "ON" if get_cfg_bool("REFERRAL_MILESTONES_ENABLED", True) else "OFF"
+    hrs = get_cfg_float("TOKEN_ACCESS_HOURS", 6.0)
+    hrs_disp = int(hrs) if hrs.is_integer() else hrs
+    daily_free = get_cfg_int("DAILY_FREE_VIDEOS", 200)
+
+    text = (
+        "⚙️ <b>Bot Settings (/settings)</b>\n\n"
+        "<b>📊 Live Overview:</b>\n"
+        f"• <b>Unlock Buttons:</b> {html.escape(ub_summary)}\n"
+        f"• <b>Shortener:</b> <code>{short_st}</code> • <b>Protect:</b> <code>{prot_st}</code> • <b>18+ Gate:</b> <code>{age_st}</code>\n"
+        f"• <b>Token:</b> <code>{hrs_disp}h</code> • <b>Daily Free:</b> <code>{daily_free}</code> • <b>Milestones:</b> <code>{ms_st}</code>\n\n"
+        "Tap a section to configure (applies immediately):"
+    )
+    rows = [[InlineKeyboardButton(f"🔓 Unlock Buttons ({ub_summary})", callback_data="sc_ub_menu")]]
+    pair = []
+    for g_idx, (g_id, g_label) in enumerate(CONFIG_GROUPS):
+        cb = "sc_uploads" if g_id == "uploads" else ("sc_ms_list" if g_id == "milestones" else f"sc_grp_{g_idx}_0")
+        pair.append(InlineKeyboardButton(g_label, callback_data=cb))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([
+        InlineKeyboardButton("❓ Settings Guide", callback_data="sc_help"),
+        InlineKeyboardButton("❌ Close", callback_data="sc_close"),
+    ])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def send_setconfig_unlock_buttons(client: Client, chat_id: int, edit_message: Message = None):
+    enabled = set(get_enabled_unlock_buttons())
+    summary = get_unlock_buttons_summary()
+    lines = [
+        f"🔓 <b>Global Unlock Buttons</b>\n",
+        f"<b>Active:</b> {html.escape(summary)}\n",
+        "Controls which buttons appear on lock/unlock &amp; VIP screens <b>everywhere</b> in the bot.\n",
+        "1️⃣ Tap a <b>Quick Preset</b> to start from an \"Only\" setup, then\n"
+        "2️⃣ Tap any checkboxes below to <b>add or remove</b> extra buttons alongside it:\n"
+    ]
+    rows = []
+    preset_row = []
+    for p_key, (p_label, p_ids) in UNLOCK_BUTTON_PRESETS.items():
+        mark = "🔘 " if enabled == set(p_ids) else ""
+        preset_row.append(InlineKeyboardButton(f"{mark}{p_label}", callback_data=f"sc_ub_pre_{p_key}"))
+        if len(preset_row) == 2:
+            rows.append(preset_row)
+            preset_row = []
+    if preset_row:
+        rows.append(preset_row)
+
+    tog_row = []
+    for bid, blabel in UNLOCK_BUTTON_CHOICES:
+        mark = "✅" if bid in enabled else "⬜"
+        tog_row.append(InlineKeyboardButton(f"{mark} {blabel}", callback_data=f"sc_ub_tog_{bid}"))
+        if len(tog_row) == 2:
+            rows.append(tog_row)
+            tog_row = []
+    if tog_row:
+        rows.append(tog_row)
+
+    rows.append([InlineKeyboardButton("🔙 Back to Settings", callback_data="sc_home")])
+    await safe_edit_or_send(client, chat_id, "\n".join(lines), reply_markup=InlineKeyboardMarkup(rows), edit_message=edit_message)
+
+
+async def send_setconfig_group_page(client: Client, chat_id: int, grp_idx: int, page: int = 0, edit_message: Message = None):
+    g_id, g_label = CONFIG_GROUPS[grp_idx]
+    keys = [k for k in CONFIG_KEYS_LIST if CONFIG_SCHEMA[k]["group"] == g_id]
+    total_pages = max(1, (len(keys) + SETCONFIG_PAGE_SIZE - 1) // SETCONFIG_PAGE_SIZE)
+    page = max(0, min(page, total_pages - 1))
+    slice_keys = keys[page * SETCONFIG_PAGE_SIZE:(page + 1) * SETCONFIG_PAGE_SIZE]
+
+    lines = [f"<b>{html.escape(g_label)}</b> (Page {page + 1}/{total_pages})\n", "Tap a toggle to flip ON/OFF, or tap a setting to edit:\n"]
+    rows = []
+    for k in slice_keys:
+        k_idx = CONFIG_KEYS_LIST.index(k)
+        meta = CONFIG_SCHEMA[k]
+        val = get_cfg(k)
+        if meta["type"] == "bool":
+            val_disp = "✅ ON" if val else "🚫 OFF"
+            lines.append(f"• <b>{html.escape(meta['label'])}:</b> {val_disp}")
+            rows.append([
+                InlineKeyboardButton(f"{'✅' if val else '🚫'} {meta['label']}", callback_data=f"sc_tog_{k_idx}_{grp_idx}_{page}")
+            ])
+        else:
+            val_str = str(val)
+            if len(val_str) > 30:
+                val_str = val_str[:27] + "..."
+            lines.append(f"• <b>{html.escape(meta['label'])}:</b> <code>{html.escape(val_str)}</code>")
+            rows.append([InlineKeyboardButton(f"✏️ {meta['label']}: {val_str[:16]}", callback_data=f"sc_v_{k_idx}_{page}")])
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"sc_grp_{grp_idx}_{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton("Next ➡️", callback_data=f"sc_grp_{grp_idx}_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton("🔙 Back to Settings", callback_data="sc_home")])
+
+    kb = InlineKeyboardMarkup(rows)
+    text = "\n".join(lines)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setconfig_detail(client: Client, chat_id: int, key_idx: int, edit_message: Message = None, page: int = 0):
+    cfg_key = CONFIG_KEYS_LIST[key_idx]
+    meta = CONFIG_SCHEMA[cfg_key]
+    grp_idx = next((i for i, (gid, _) in enumerate(CONFIG_GROUPS) if gid == meta["group"]), 0)
+    cur_val = get_cfg(cfg_key)
+    def_val = meta["default"]
+
+    text = (
+        f"⚙️ <b>{html.escape(meta['label'])}</b>\n"
+        f"ℹ️ {html.escape(meta['desc'])}\n\n"
+        f"📌 <b>Current:</b> <code>{html.escape(str(cur_val))}</code>\n"
+        f"📄 <b>Default:</b> <code>{html.escape(str(def_val))}</code>"
+    )
+    rows = []
+    if meta["type"] == "bool":
+        rows.append([InlineKeyboardButton("🔄 Toggle ON / OFF", callback_data=f"sc_tog_{key_idx}_{grp_idx}_{page}")])
+    else:
+        rows.append([InlineKeyboardButton("✏️ Change Value", callback_data=f"sc_ed_{key_idx}_{page}")])
+    rows.append([
+        InlineKeyboardButton("♻️ Reset Default", callback_data=f"sc_rst_{key_idx}_{page}"),
+        InlineKeyboardButton("🔙 Back", callback_data=f"sc_grp_{grp_idx}_{page}"),
+    ])
+    kb = InlineKeyboardMarkup(rows)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+async def send_setconfig_milestones(client: Client, chat_id: int, edit_message: Message = None):
+    enabled = get_cfg_bool("REFERRAL_MILESTONES_ENABLED", True)
+    ms = get_all_referral_milestones_raw()
+    sorted_keys = sorted(ms.keys(), key=lambda x: int(x) if str(x).isdigit() else 999999)
+
+    lines = [
+        f"🏆 <b>Referral Milestones</b> ({'✅ Enabled' if enabled else '🚫 Disabled'})\n",
+        "Users automatically earn VIP days when they reach these referral counts:\n"
+    ]
+    rows = [
+        [InlineKeyboardButton(f"{'🚫 Disable Milestones' if enabled else '✅ Enable Milestones'}", callback_data="sc_ms_glob")],
+    ]
+    for idx, rk in enumerate(sorted_keys):
+        d = ms[rk]
+        st_icon = "✅" if d.get("enabled", True) else "🚫"
+        lines.append(f"• {st_icon} <b>{rk} Referrals</b> → <b>{d.get('days', 0)} Day(s)</b> ({html.escape(str(d.get('label', '')))})")
+        rows.append([
+            InlineKeyboardButton(f"{st_icon} {rk} refs", callback_data=f"sc_ms_tog_{idx}"),
+            InlineKeyboardButton("✏️ Edit", callback_data=f"sc_ms_ed_{idx}"),
+            InlineKeyboardButton("🗑️ Delete", callback_data=f"sc_ms_del_{idx}"),
+        ])
+    rows.append([
+        InlineKeyboardButton("➕ Add Tier", callback_data="sc_ms_add"),
+        InlineKeyboardButton("♻️ Reset Defaults", callback_data="sc_ms_rst"),
+    ])
+    rows.append([InlineKeyboardButton("🔙 Back to Settings", callback_data="sc_home")])
+
+    kb = InlineKeyboardMarkup(rows)
+    text = "\n".join(lines)
+    await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=edit_message)
+
+
+@bot.on_message(filters.command(["setconfig", "settings"]) & filters.private & admin_only)
+async def setconfig_cmd(client: Client, message: Message):
+    """Opens the unified /setconfig live settings dashboard."""
+    clear_admin_input_states(message.from_user.id)
+    text, kb = _build_setconfig_home_markup()
+    await message.reply(text, reply_markup=kb)
+
+
+@bot.on_callback_query(filters.regex(r"^sc_"))
+async def setconfig_callbacks(client: Client, callback_query: CallbackQuery):
+    user_id = callback_query.from_user.id
+    if not is_admin(user_id):
+        await callback_query.answer("❌ Admin only.", show_alert=True)
+        return
+
+    data = callback_query.data
+    chat_id = callback_query.message.chat.id
+
+    if data == "sc_close":
+        admin_setconfig_state.pop(user_id, None)
+        await callback_query.message.delete()
+        await callback_query.answer()
+        return
+
+    if data == "sc_home":
+        clear_admin_input_states(user_id)
+        text, kb = _build_setconfig_home_markup()
+        await safe_edit_or_send(client, chat_id, text, reply_markup=kb, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data == "sc_help":
+        help_text = (
+            "❓ <b>How /settings Works</b>\n\n"
+            "• <b>🔓 Unlock Buttons</b> — Pick \"Shortener Only\", \"Red Token Only\", etc., or mix &amp; match buttons globally across the bot.\n"
+            "• <b>⏱️ Tokens &amp; Access Timing</b> — How long tokens, verification, menus, and downloads last.\n"
+            "• <b>📜 Free Limits &amp; Scrolls</b> — Daily free videos, scrolls, and bookmark limits.\n"
+            "• <b>🔗 Links, Pricing &amp; Bots</b> — VIP buy URL, paybot label, verify bot, and prices.\n"
+            "• <b>🏆 Referral Milestones</b> — Add, edit, or toggle VIP day rewards for referrals.\n"
+            "• <b>🛡️ Protection &amp; Display</b> — Content protection, age gate, shortener, rate limits.\n"
+            "• <b>📤 Upload System</b> — Upload rewards, daily caps, and review settings.\n\n"
+            "💡 <i>Tap any setting to read what it does before changing it.</i>"
+        )
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Settings", callback_data="sc_home")]])
+        await safe_edit_or_send(client, chat_id, help_text, reply_markup=kb, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data == "sc_ub_menu":
+        await send_setconfig_unlock_buttons(client, chat_id, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sc_ub_pre_"):
+        p_key = data[10:]
+        if p_key in UNLOCK_BUTTON_PRESETS:
+            p_label, p_ids = UNLOCK_BUTTON_PRESETS[p_key]
+            set_enabled_unlock_buttons(list(p_ids))
+            if "ad" in p_ids and get_cfg_bool("SHORTENER_DISABLED", False):
+                set_cfg("SHORTENER_DISABLED", False)
+            if "vip" in p_ids and get_cfg_bool("TOKEN_BUTTON_DISABLED", False):
+                set_cfg("TOKEN_BUTTON_DISABLED", False)
+            await callback_query.answer(f"Applied: {p_label}")
+            await send_setconfig_unlock_buttons(client, chat_id, edit_message=callback_query.message)
+        return
+
+    if data.startswith("sc_ub_tog_"):
+        bid = data[10:]
+        cur = get_enabled_unlock_buttons()
+        if bid in cur:
+            cur = [x for x in cur if x != bid]
+        else:
+            cur = cur + [bid]
+            if bid == "ad" and get_cfg_bool("SHORTENER_DISABLED", False):
+                set_cfg("SHORTENER_DISABLED", False)
+            if bid == "vip" and get_cfg_bool("TOKEN_BUTTON_DISABLED", False):
+                set_cfg("TOKEN_BUTTON_DISABLED", False)
+        set_enabled_unlock_buttons(cur)
+        await callback_query.answer("Unlock buttons updated!")
+        await send_setconfig_unlock_buttons(client, chat_id, edit_message=callback_query.message)
+        return
+
+    if data == "sc_cancel_input":
+        admin_setconfig_state.pop(user_id, None)
+        await safe_edit_or_send(client, chat_id, "❌ Edit cancelled.", edit_message=callback_query.message)
+        await callback_query.answer("Cancelled")
+        return
+
+    if data == "sc_uploads":
+        await callback_query.answer()
+        await config_upload_cmd(client, callback_query.message, edit_message=callback_query.message, show_setconfig_back=True)
+        return
+
+    if data.startswith("sc_grp_"):
+        _, _, g_s, pg_s = data.split("_")
+        await send_setconfig_group_page(client, chat_id, int(g_s), int(pg_s), edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sc_v_"):
+        parts = data.split("_")
+        k_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        await send_setconfig_detail(client, chat_id, k_idx, edit_message=callback_query.message, page=page)
+        await callback_query.answer()
+        return
+
+    if data.startswith("sc_tog_"):
+        parts = data.split("_")
+        k_idx, g_idx, pg = int(parts[2]), int(parts[3]), int(parts[4])
+        cfg_key = CONFIG_KEYS_LIST[k_idx]
+        new_val = not get_cfg_bool(cfg_key, False)
+        set_cfg(cfg_key, new_val)
+        await callback_query.answer(f"{CONFIG_SCHEMA[cfg_key]['label']}: {'ON' if new_val else 'OFF'}")
+        await send_setconfig_group_page(client, chat_id, g_idx, pg, edit_message=callback_query.message)
+        return
+
+    if data.startswith("sc_ed_"):
+        parts = data.split("_")
+        k_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        cfg_key = CONFIG_KEYS_LIST[k_idx]
+        meta = CONFIG_SCHEMA[cfg_key]
+        clear_admin_input_states(user_id, preserve="setconfig")
+        admin_setconfig_state[user_id] = {"mode": "edit_key", "key_idx": k_idx, "page": page}
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sc_cancel_input")]])
+        await callback_query.message.reply(
+            f"✏️ <b>{html.escape(meta['label'])}</b>\n"
+            f"ℹ️ {html.escape(meta['desc'])}\n\n"
+            f"Current: <code>{html.escape(str(get_cfg(cfg_key)))}</code>\n"
+            f"Send the new <code>{meta['type']}</code> value below, or tap <b>❌ Cancel</b>:",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sc_rst_"):
+        parts = data.split("_")
+        k_idx = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        cfg_key = CONFIG_KEYS_LIST[k_idx]
+        reset_cfg(cfg_key)
+        await callback_query.answer("♻️ Reset to default!", show_alert=True)
+        await send_setconfig_detail(client, chat_id, k_idx, edit_message=callback_query.message, page=page)
+        return
+
+    if data == "sc_ms_list":
+        await send_setconfig_milestones(client, chat_id, edit_message=callback_query.message)
+        await callback_query.answer()
+        return
+
+    if data == "sc_ms_glob":
+        new_val = not get_cfg_bool("REFERRAL_MILESTONES_ENABLED", True)
+        set_cfg("REFERRAL_MILESTONES_ENABLED", new_val)
+        await callback_query.answer(f"Milestones: {'Enabled' if new_val else 'Disabled'}")
+        await send_setconfig_milestones(client, chat_id, edit_message=callback_query.message)
+        return
+
+    if data == "sc_ms_rst":
+        reset_cfg("REFERRAL_MILESTONES")
+        set_cfg("REFERRAL_MILESTONES_ENABLED", True)
+        await callback_query.answer("♻️ Milestones reset!", show_alert=True)
+        await send_setconfig_milestones(client, chat_id, edit_message=callback_query.message)
+        return
+
+    if data == "sc_ms_add":
+        clear_admin_input_states(user_id, preserve="setconfig")
+        admin_setconfig_state[user_id] = {"mode": "ms_add"}
+        cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sc_cancel_input")]])
+        await callback_query.message.reply(
+            "➕ Send the new tier as <code>referrals:days:label</code>\n"
+            "Example: <code>15:5:Gold Tier</code> (15 referrals → 5 VIP days):",
+            reply_markup=cancel_kb,
+        )
+        await callback_query.answer()
+        return
+
+    if data.startswith("sc_ms_tog_") or data.startswith("sc_ms_ed_") or data.startswith("sc_ms_del_"):
+        parts = data.split("_")
+        action = parts[2]
+        idx = int(parts[3])
+        ms = copy.deepcopy(get_all_referral_milestones_raw())
+        sorted_keys = sorted(ms.keys(), key=lambda x: int(x) if str(x).isdigit() else 999999)
+        if not (0 <= idx < len(sorted_keys)):
+            await callback_query.answer("Tier not found.", show_alert=True)
+            return
+        rk = sorted_keys[idx]
+        if action == "tog":
+            ms[rk]["enabled"] = not ms[rk].get("enabled", True)
+            set_referral_milestones(ms)
+            await callback_query.answer("Tier updated!")
+            await send_setconfig_milestones(client, chat_id, edit_message=callback_query.message)
+        elif action == "del":
+            ms.pop(rk, None)
+            set_referral_milestones(ms)
+            await callback_query.answer("🗑️ Tier removed!")
+            await send_setconfig_milestones(client, chat_id, edit_message=callback_query.message)
+        elif action == "ed":
+            clear_admin_input_states(user_id, preserve="setconfig")
+            admin_setconfig_state[user_id] = {"mode": "ms_edit", "old_key": rk}
+            cancel_kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="sc_cancel_input")]])
+            await callback_query.message.reply(
+                f"✏️ Editing <b>{rk} Referrals</b> tier.\n"
+                f"Send updated tier as <code>referrals:days:label</code> (e.g. <code>{rk}:3:VIP Tier</code>):",
+                reply_markup=cancel_kb,
+            )
+            await callback_query.answer()
+        return
 
 # --- Auto-Delete & Protect Content Settings ---
 @bot.on_message(filters.command('toggle_auto_delete') & filters.private & admin_only)
@@ -7348,9 +9912,8 @@ async def toggle_auto_delete(client: Client, message: Message):
     user_id = message.from_user.id
     logger.info(f"Admin {user_id} requested to toggle auto-delete.")
     try:
-        s = settings_collection.find_one({'_id': 'settings'}) or {'auto_delete': True}
-        new_status = not s.get('auto_delete', True)
-        settings_collection.update_one({'_id': 'settings'}, {'$set': {'auto_delete': new_status}}, upsert=True)
+        new_status = not get_cfg_bool("AUTO_DELETE", True)
+        set_cfg("AUTO_DELETE", new_status)
         await message.reply(f"Auto-delete feature (for videos *sent into the channel*) is now {'<b>enabled</b> ✅' if new_status else '<b>disabled</b> 🚫'}.")
         logger.info(f"Admin {user_id} toggled auto-delete to {'enabled' if new_status else 'disabled'}.")
     except Exception as e:
@@ -7363,9 +9926,8 @@ async def toggle_protect(client: Client, message: Message):
     user_id = message.from_user.id
     logger.info(f"Admin {user_id} requested to toggle content protection.")
     try:
-        s = settings_collection.find_one({'_id': 'settings'}) or {'protect_content': True}
-        new_status = not s.get('protect_content', True)
-        settings_collection.update_one({'_id': 'settings'}, {'$set': {'protect_content': new_status}}, upsert=True)
+        new_status = not get_cfg_bool("PROTECT_CONTENT", True)
+        set_cfg("PROTECT_CONTENT", new_status)
         await message.reply(f"Content protection is now {'<b>enabled</b> ✅' if new_status else '<b>disabled</b> 🚫'}.")
         logger.info(f"Admin {user_id} toggled content protection to {'enabled' if new_status else 'disabled'}.")
     except Exception as e:
@@ -7385,23 +9947,34 @@ async def cleanup_expired_data():
             )
             logger.info("Expired tokens cleanup completed.")
 
-            all_users = users_collection.find({})
-            for user in all_users:
-                user_id = user['user_id']
-
-                is_currently_premium = is_premium_user(user_id)
-
-                bookmarked_videos = user.get('bookmarked_videos', [])
-
-                if not is_currently_premium and len(bookmarked_videos) > config.FREE_USER_SAVE_LIMIT:
-                    bookmarked_videos.sort(key=lambda x: x.get('bookmarked_at', datetime.min.replace(tzinfo=timezone.utc)), reverse=True)
-                    truncated_bookmarks = bookmarked_videos[:config.FREE_USER_SAVE_LIMIT]
-
-                    users_collection.update_one(
-                        {'user_id': user_id},
-                        {'$set': {'bookmarked_videos': truncated_bookmarks}}
+            free_save_limit = get_cfg_int("FREE_USER_SAVE_LIMIT", 5)
+            over_limit_users = list(users_collection.find(
+                {f'bookmarked_videos.{free_save_limit}': {'$exists': True}},
+                {'user_id': 1, 'bookmarked_videos': 1}
+            ))
+            if over_limit_users:
+                premium_user_ids = {
+                    d['user_id']
+                    for d in tokens_collection.find(
+                        {'tokens': {'$elemMatch': {'is_activated': True, 'is_admin_granted': True, 'expires_at': {'$gt': now}}}},
+                        {'user_id': 1}
                     )
-                    logger.info(f"User {user_id}'s bookmarked videos truncated to {config.FREE_USER_SAVE_LIMIT}.")
+                }
+                trunc_ops = []
+                for user in over_limit_users:
+                    uid = user['user_id']
+                    if uid in premium_user_ids:
+                        continue
+                    bookmarked_videos = user.get('bookmarked_videos', [])
+                    if len(bookmarked_videos) > free_save_limit:
+                        bookmarked_videos.sort(key=lambda x: x.get('bookmarked_at', datetime.min.replace(tzinfo=timezone.utc)), reverse=True)
+                        trunc_ops.append(UpdateOne(
+                            {'user_id': uid},
+                            {'$set': {'bookmarked_videos': bookmarked_videos[:free_save_limit]}}
+                        ))
+                if trunc_ops:
+                    users_collection.bulk_write(trunc_ops)
+                    logger.info(f"Truncated bookmarked videos to {free_save_limit} for {len(trunc_ops)} non-premium users.")
 
             history_collection.delete_many({'history': {'$size': 0}})
             logger.info("Empty history documents cleanup completed.")
@@ -7426,7 +9999,8 @@ async def cleanup_expired_menus():
     while True:
         logger.info("Starting expired menu cleanup task.")
         now = datetime.now(timezone.utc)
-        expired_threshold = now - timedelta(minutes=config.MENU_EXPIRY_MINUTES)
+        menu_expiry_mins = get_cfg_int("MENU_EXPIRY_MINUTES", 10)
+        expired_threshold = now - timedelta(minutes=menu_expiry_mins)
 
         users_to_clear = []
         for user_id, menu_info in list(active_video_message.items()):
@@ -7435,29 +10009,18 @@ async def cleanup_expired_menus():
                 message_id = menu_info['message_id']
 
                 logger.info(f"Attempting to delete expired menu for user {user_id} (msg_id: {message_id}, chat_id: {chat_id}).")
+                exp_text, exp_kb = await get_message("video_expired")
                 try:
                     await bot.delete_messages(chat_id, message_id)
                     logger.info(f"Successfully deleted expired menu message {message_id} for user {user_id}.")
-                    await bot.send_message(
-                        chat_id,
-                        "⏳ Video Expired!\nTap below to get a new video.",
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Get Video", callback_data="get_default_video")]])
-                    )
+                    await bot.send_message(chat_id, exp_text, reply_markup=exp_kb)
                 except MessageIdInvalid:
                     logger.info(f"Expired menu message {message_id} for user {user_id} already deleted or invalid.")
-                    await bot.send_message(
-                        chat_id,
-                        "⏳ Video Expired!\nTap below to get a new video.",
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Get Video", callback_data="get_default_video")]])
-                    )
+                    await bot.send_message(chat_id, exp_text, reply_markup=exp_kb)
                 except Exception as e:
                     logger.error(f"Failed to delete expired menu message {message_id} for user {user_id}: {e}", exc_info=True)
                     try:
-                        await bot.send_message(
-                            chat_id,
-                            "⏳ Video Expired!\nTap below to get a new video.",
-                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Get Video", callback_data="get_default_video")]])
-                        )
+                        await bot.send_message(chat_id, exp_text, reply_markup=exp_kb)
                     except Exception as send_e:
                         logger.error(f"Failed to send expiry notification to user {user_id}: {send_e}")
                 finally:
@@ -7468,13 +10031,31 @@ async def cleanup_expired_menus():
             logger.info(f"Cleared active_video_message state for user {user_id} after menu expiry.")
 
         try:
-            sleep_interval = max(60, config.MENU_EXPIRY_MINUTES * 60 / 2)
+            sleep_interval = max(60, menu_expiry_mins * 60 / 2)
             await asyncio.sleep(sleep_interval)
         except asyncio.CancelledError:
             logger.info("cleanup_expired_menus task cancelled gracefully.")
             break
         except Exception as e:
             logger.error(f"Error during sleep in cleanup_expired_menus: {e}", exc_info=True)
+
+async def _verify_media_batch(channel_id: int, batch: list[tuple[str, int]]):
+    """Verifies a batch of channel message IDs in a single Telegram API call."""
+    msg_ids = [mid for _, mid in batch]
+    try:
+        msgs = await bot.get_messages(channel_id, msg_ids)
+        if not isinstance(msgs, list):
+            msgs = [msgs] if msgs else []
+        found_ids = {m.id for m in msgs if m and not getattr(m, "empty", False)}
+        for video_uuid, mid in batch:
+            if mid not in found_ids:
+                logger.warning(f"Video {video_uuid} (message_id: {mid}) no longer exists in channel. (Would delete, but deletion is disabled)")
+    except FloodWait as fw:
+        logger.warning(f"FloodWait during media batch verification: sleeping {fw.value}s.")
+        await asyncio.sleep(fw.value)
+    except Exception as e:
+        logger.error(f"Error verifying media batch in channel {channel_id}: {e}", exc_info=True)
+
 
 async def verify_and_cleanup_media():
     """Periodically verifies if media files still exist in the channel and logs missing/inaccessible entries, but does NOT delete anything."""
@@ -7486,27 +10067,21 @@ async def verify_and_cleanup_media():
             continue
 
         try:
-            all_media = list(media_collection.find({}))
-            for media_item in all_media:
+            batch = []
+            cursor = media_collection.find({}, {'uuid': 1, 'message_id': 1})
+            for media_item in cursor:
                 video_uuid = media_item.get('uuid')
                 message_id_in_channel = media_item.get('message_id')
-
                 if not message_id_in_channel:
                     logger.warning(f"Media item {video_uuid} has no message_id in channel. (Would delete, but deletion is disabled)")
                     continue
-
-                try:
-                    await bot.get_messages(DATA_CHANNEL_ID, message_id_in_channel)
-                    logger.debug(f"Verified media {video_uuid} (message_id: {message_id_in_channel}) exists in channel.")
-                except (MessageIdInvalid, ValueError):
-                    logger.warning(f"Video {video_uuid} (message_id: {message_id_in_channel}) no longer exists in channel. (Would delete, but deletion is disabled)")
-                    continue
-                except Exception as e:
-                    logger.error(f"Error verifying media {video_uuid} in channel {DATA_CHANNEL_ID}: {e}", exc_info=True)
-                    if "not enough rights" in str(e).lower() or "permission" in str(e).lower() or "access" in str(e).lower():
-                        logger.warning(f"Bot has no access to channel. Skipping deletion for {video_uuid}.")
-                        continue
-                    continue
+                batch.append((video_uuid, message_id_in_channel))
+                if len(batch) >= 100:
+                    await _verify_media_batch(DATA_CHANNEL_ID, batch)
+                    batch.clear()
+                    await asyncio.sleep(0.5)
+            if batch:
+                await _verify_media_batch(DATA_CHANNEL_ID, batch)
 
             logger.info("Media verification and cleanup task completed.")
         except asyncio.CancelledError:
@@ -7570,16 +10145,14 @@ async def monitor_ssrb_verifications(client: Client):
                 logger.info(f"Detected new SSRB verification for user {user_id}. Granting token...")
 
                 # Grant token
-                duration = config.VERIFICATION_TOKEN_DURATION_HOURS * 3600
+                verify_hours = get_cfg_float("VERIFICATION_TOKEN_DURATION_HOURS", 6.0)
+                duration = int(verify_hours * 3600)
                 add_token(user_id, duration_seconds=duration, is_admin_granted=False, is_activated=True)
 
                 # Notify user
                 try:
-                    await client.send_message(
-                        user_id,
-                        f"✅ <b>Verification Successful!</b>\n\n"
-                        f"You now have active access to the bot. Enjoy your watch! 🍿"
-                    )
+                    ssrb_text, ssrb_kb = await get_message("ssrb_verification_success", hours=int(verify_hours) if verify_hours.is_integer() else verify_hours)
+                    await client.send_message(user_id, ssrb_text, reply_markup=ssrb_kb)
                 except Exception as e:
                     logger.warning(f"Failed to notify user {user_id} about ATDB token: {e}")
 
@@ -7643,13 +10216,14 @@ async def run_bot_background():
             new_session_string = await bot.export_session_string()
             set_session_string(new_session_string)
 
-        # Load admins and run background tasks
+        # Load admins and channel settings, then initialize dynamic config + registries
         await load_admins_from_db()
         await load_data_channel_id()
         await load_force_sub_channels()
         await load_shortener_setting()
         await load_token_button_setting()
         await load_upload_config()
+        await initialize_config(bot)
         await health_check()
         create_tracked_task(cleanup_expired_data())
         create_tracked_task(verify_and_cleanup_media())
