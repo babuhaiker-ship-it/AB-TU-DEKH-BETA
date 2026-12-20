@@ -421,6 +421,15 @@ _user_cmd_locks = set()         # (user_id, cmd_key) in-flight guard
 def _touch_user_session(user_id: int):
     """Records activity timestamp and trims oversized history lists to protect Render RAM."""
     _session_last_used[user_id] = time.monotonic()
+    # Update last_active timestamp in user document in DB for true 24h DAU stats
+    try:
+        users_collection.update_one(
+            {'user_id': user_id},
+            {'$set': {'last_active': datetime.now(timezone.utc)}},
+            upsert=True
+        )
+    except Exception:
+        pass
     sess = user_session_history.get(user_id)
     if sess and isinstance(sess.get('videos'), list) and len(sess['videos']) > 100:
         excess = len(sess['videos']) - 100
@@ -8661,17 +8670,11 @@ def _build_bot_stats_markup() -> tuple[str, InlineKeyboardMarkup]:
     total_categories = categories_collection.count_documents({})
     pending_uploads = pending_uploads_collection.count_documents({'status': 'pending'})
 
-    # Calculate active users (users with activity or interaction in the last 24 hours, if tracked, or total users)
+    # Calculate active users (users with real activity within the last 24 hours)
     one_day_ago = datetime.now(timezone.utc) - timedelta(days=1)
     active_users_24h = users_collection.count_documents({
-        '$or': [
-            {'last_active': {'$gte': one_day_ago}},
-            {'updated_at': {'$gte': one_day_ago}},
-            {'created_at': {'$gte': one_day_ago}}
-        ]
+        'last_active': {'$gte': one_day_ago}
     })
-    if active_users_24h == 0:
-        active_users_24h = total_users # Fallback if specific activity timestamp isn't indexed
 
     stats_text = (
         "📊 <b>Bot Statistics & Activity</b> 📈\n\n"
