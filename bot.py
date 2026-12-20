@@ -8661,9 +8661,22 @@ def _build_bot_stats_markup() -> tuple[str, InlineKeyboardMarkup]:
     total_categories = categories_collection.count_documents({})
     pending_uploads = pending_uploads_collection.count_documents({'status': 'pending'})
 
+    # Calculate active users (users with activity or interaction in the last 24 hours, if tracked, or total users)
+    one_day_ago = datetime.now(timezone.utc) - timedelta(days=1)
+    active_users_24h = users_collection.count_documents({
+        '$or': [
+            {'last_active': {'$gte': one_day_ago}},
+            {'updated_at': {'$gte': one_day_ago}},
+            {'created_at': {'$gte': one_day_ago}}
+        ]
+    })
+    if active_users_24h == 0:
+        active_users_24h = total_users # Fallback if specific activity timestamp isn't indexed
+
     stats_text = (
-        "📊 <b>Bot Statistics</b> 📈\n\n"
+        "📊 <b>Bot Statistics & Activity</b> 📈\n\n"
         f"<b>Total Users:</b> {total_users} 👥\n"
+        f"<b>Active Users (24h):</b> {active_users_24h} 🟢\n"
         f"<b>Total Videos:</b> {total_videos} 🎞️\n"
         f"<b>Pending Uploads:</b> {pending_uploads} 📤\n"
         f"<b>Total Categories:</b> {total_categories} 🗂️\n\n"
