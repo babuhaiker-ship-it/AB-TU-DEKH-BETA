@@ -7881,6 +7881,9 @@ async def process_batch_queue(user_id: int, client: Client):
             invalidate_category_count_cache(category)
             state['next_sequence'] += 1
             state['videos_this_session'] += 1
+            if 'session_uuids' not in state:
+                state['session_uuids'] = []
+            state['session_uuids'].append(video_uuid)
 
             await message.reply_text(
                 f"✅ File Added to <b>{html.escape(category)}</b>!\n"
@@ -7904,9 +7907,47 @@ async def process_batch_queue(user_id: int, client: Client):
         batch_add_state[user_id]['is_processing'] = False
         if not batch_add_state[user_id]['video_queue']:
             logger.info(f"Batch processing queue for admin {user_id} is now empty.")
-            await client.send_message(user_id, "✅ All queued videos have been processed. You can send more videos or type /done.")
+            session_uuids = batch_add_state[user_id].get('session_uuids', [])
+            kb = None
+            if session_uuids:
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Create Batch Link", callback_data="create_batch_from_add")]])
+            await client.send_message(user_id, "✅ All queued videos have been processed. You can send more videos or type /done.", reply_markup=kb)
         else:
             logger.info(f"Batch processing stopped for admin {user_id}. {len(batch_add_state[user_id]['video_queue'])} videos remain in queue.")
+
+@bot.on_callback_query(filters.regex(r"^create_batch_from_add$"))
+async def create_batch_from_add_callback(client: Client, callback_query: CallbackQuery):
+    user_id = callback_query.from_user.id
+    try:
+        if not is_admin(user_id):
+            await callback_query.answer("❌ Not authorized. 🚫", show_alert=True)
+            return
+
+        state = batch_add_state.get(user_id)
+        if not state or not state.get('session_uuids'):
+            await callback_query.answer("❌ No videos found for this batch session.", show_alert=True)
+            return
+
+        video_uuids = state['session_uuids']
+        batch_id = str(uuid.uuid4())
+
+        video_batches_collection.insert_one({
+            "batch_id": batch_id,
+            "video_uuids": video_uuids,
+            "created_by": user_id,
+            "created_at": datetime.now(timezone.utc)
+        })
+
+        share_link = f"https://t.me/{get_bot_username_clean()}?start=batch_{batch_id}"
+        await callback_query.answer("✅ Batch link created successfully!", show_alert=False)
+        await callback_query.message.reply_text(
+            f"🎉 <b>Batch Link Successfully Created!</b>\n\n"
+            f"🔗 <b>Shareable Link:</b>\n<code>{share_link}</code>\n\n"
+            f"Total videos in batch: <b>{len(video_uuids)}</b>"
+        )
+    except Exception as e:
+        logger.error(f"Error creating batch link from add state for user {user_id}: {e}", exc_info=True)
+        await callback_query.answer("❌ Error creating batch link.", show_alert=True)
 
 @bot.on_message(filters.command("batchadd") & filters.private & admin_only)
 async def batchadd_cmd(client: Client, message: Message):
@@ -7972,6 +8013,7 @@ async def batch_select_category_callback(client: Client, callback_query: Callbac
             'batch_mode': True,
             'current_category': category_name,
             'videos_this_session': 0,
+            'session_uuids': [],
             'next_sequence': next_sequence_for_batch,
             'video_queue': deque(),
             'is_processing': False
