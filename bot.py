@@ -4360,8 +4360,8 @@ def video_nav_keyboard(
         if video_doc:
             media_group_id = video_doc.get('media_group_id')
 
-    # Insert "See Full Collection" at the very top of the keyboard if part of a media group
-    if media_group_id:
+    # Insert "See Full Collection" at the very top of the keyboard if part of a media group (Allowed in Saved, Shared, or Main/Get Video menus)
+    if media_group_id and (is_saved or is_shared_link or (not is_batch)):
         buttons.append([InlineKeyboardButton("🖼️ See Full Collection", callback_data=f"valb_{video_uuid}")])
 
     # --- Row 1: Interaction (Like/Dislike) & Download ---
@@ -8268,9 +8268,16 @@ async def handle_user_upload(client: Client, message: Message):
 
     upload_inactivity_timers[user_id] = create_tracked_task(delayed_upload_done_notification(user_id, client))
 
-    # 8. Notify User (Maintain ONE status message per upload session)
+    # 8. Notify User (Maintain ONE status message per upload session, and send separate scroll credit msg)
     if UPLOAD_CONFIG['auto_give_scrolls']:
         reward_line = f"🎁 <b>Instant Reward:</b> <code>+{UPLOAD_CONFIG['temp_scrolls_amount']} Temporary Scrolls added!</code>"
+        try:
+            await client.send_message(
+                message.chat.id,
+                f"🎁 <b>Free Scrolls Credited!</b>\n\n+{UPLOAD_CONFIG['temp_scrolls_amount']} Temporary Scrolls have been added to your account for your upload! ✨"
+            )
+        except Exception as e:
+            logger.warning(f"Could not send free scrolls message to user {user_id}: {e}")
     else:
         if threshold_met:
             reward_line = ""
