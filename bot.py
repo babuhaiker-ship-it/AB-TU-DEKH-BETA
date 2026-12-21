@@ -6495,10 +6495,22 @@ async def navigate_batch_video(client: Client, callback_query: CallbackQuery):
             return
         total_videos = len(video_uuids)
 
-        # --- MODIFICATION: Check for last video ---
+        # --- MODIFICATION: End of batch reached ---
         if action == "next_batch" and current_index >= total_videos - 1:
-            popup_text, _ = await get_message("end_of_list_popup")
-            await callback_query.answer(popup_text[:200], show_alert=True)
+            # Delete current player message, switch to main menu, and show popup notification
+            try:
+                await callback_query.message.delete()
+            except Exception:
+                pass
+            if user_id in user_session_history:
+                user_session_history.pop(user_id, None)
+            if user_id in active_video_message:
+                active_video_message.pop(user_id, None)
+
+            main_kb = await get_main_keyboard(user_id)
+            main_text, _ = await get_message("welcome_returning", first_name=callback_query.from_user.first_name)
+            await client.send_message(chat_id, main_text, reply_markup=main_kb)
+            await callback_query.answer("❌ No more videos to play in this batch. Switching to main menu.", show_alert=True)
             return
         # --- END MODIFICATION ---
 
