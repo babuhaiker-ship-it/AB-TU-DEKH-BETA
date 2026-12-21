@@ -4432,7 +4432,7 @@ def video_nav_keyboard(
         if is_batch and original_video_uuid:
             row_3_buttons.append(InlineKeyboardButton("🔙 Back to Video", callback_data=f"back_from_share|{original_video_uuid}"))
         else:
-            row_3_buttons.append(InlineKeyboardButton("👀 Discover More", callback_data="watch_more"))
+            row_3_buttons.append(InlineKeyboardButton("🍿 Watch More", callback_data="watch_more"))
     elif is_saved:
         row_3_buttons.append(InlineKeyboardButton("🔙 Go Back", callback_data="back_to_saved_cats"))
     else:
