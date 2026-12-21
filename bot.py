@@ -2274,6 +2274,11 @@ def _evaluate_gate_policy(
 ) -> tuple[bool, dict]:
     """Evaluates a Feature Gate policy without triggering blocked side-effects."""
     policy = get_gate_policy(gate_key)
+    # If the user selected the "Free (No Token Needed)" unlock preset, override all gates to 'free'!
+    cur_buttons = get_enabled_unlock_buttons()
+    if not cur_buttons:
+        return True, policy
+
     req = policy.get("requirement", "free")
     # Ensure both normal tokens and Red Tokens (VIP) grant access on gated features
     effective_req = "any_token_or_vip" if req == "vip_only" else req
