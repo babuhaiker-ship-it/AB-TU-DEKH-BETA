@@ -3793,7 +3793,7 @@ async def delete_broken_video_from_db_and_channel(client: Client, video_uuid: st
 def _build_free_left_block(user_id: int) -> str:
     """Formats remaining free views/scrolls + reset schedule for non-saved video menus."""
     try:
-        # If the admin selected the "Free (No Token Needed)" preset, hide quota counters entirely
+        # If the admin selected the "Free (No Token Needed)" preset, hide quota & scroll counters entirely
         if not get_enabled_unlock_buttons():
             return ""
 
