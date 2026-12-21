@@ -669,6 +669,7 @@ UNLOCK_BUTTON_CHOICES = [
 UNLOCK_METHOD_IDS = {"ad", "ssrb", "vip"}
 UNLOCK_EXTRA_IDS = {"bank", "upload", "refer", "refresh"}
 UNLOCK_BUTTON_PRESETS = {
+    "free_all": ("🆓 Free (No Token Needed)", []),
     "all": ("♻️ All Buttons", ["bank", "ad", "ssrb", "upload", "vip", "refer", "refresh"]),
     "shortener_only": ("🔗 Shortener Only", ["ad", "refresh"]),
     "ssrb_only": ("🔐 Human Verify Only", ["ssrb", "refresh"]),
